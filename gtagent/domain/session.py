@@ -112,10 +112,47 @@ class CallSession:
     cross_sell_offered: bool = False
     recent_retailer: list[str] = field(default_factory=list)
     last_agent_text: str = ""
+    agent_since_retailer: list[str] = field(default_factory=list)
+    replied_to: str = ""            # everything the agent said that the retailer's latest utterance answers
+    pitched: list[str] = field(default_factory=list)   # due SKUs the agent has already suggested this call
+    pitch_pending: str | None = None   # due SKU suggested in the agent turn the retailer is now answering
+    suggestions_off: bool = False      # retailer turned a suggestion down: no more until they ask for one
+    pitch_budget: int = 3              # max due suggestions while they keep saying yes (+3 each time they ask)
     clock_hhmm: str | None = None   # call's local time (set by the agent); callbacks must be after it
 
-    COMPLAINT_RX = re.compile(r"galat|kam aay|kam mil|sirf \d+ (aaye|mile)|damage|toota|tuta|leak|late aay|der se|"
-                              r"expired|shikayat|complaint|wrong|short|गलत|कम आ|टूट|शिकायत|देर से", re.I)
+    COMPLAINT_RX = re.compile(r"galat|kam aay|kam mil|sirf \d+ (aaye|mile)|damage|toot|tute|tuta|tuti|broke|leak|late aay|der se|"
+                              r"expire|shikayat|complain|wrong|short|kharab|problem|issue|dikkat|pareshan|nahi aaya|"
+                              r"nahi pahunch|missing|defect|quality|fake|nakli|phata|bekar|delay|galti|mistake|error|nahi mila|kam tha|"
+                              r"kam the|zyada aa|alag aa|badal|wapas|return|refund|naraz|gussa|ganda|sada|sad gay|"
+                              r"purana maal|seal|"
+                              r"गलत|कम आ|टूट|शिकायत|देर से|खराब|ख़राब|दिक्कत|परेशान|नहीं आया|नहीं पहुँच|नहीं पहुंच|नकली|"
+                              r"फटा|बेकार|एक्सपायर|प्रॉब्लम|समस्या|गलती|ग़लती|नहीं मिला|कम था|कम थे|ज़्यादा आ|ज्यादा आ|अलग आ|वापस|"
+                              r"रिटर्न|नाराज़|नाराज|गुस्सा|गंदा|सड़|पुराना माल|सील", re.I)
+    # "don't call me again" (CS16) - but not "not now" (time words): that is a callback
+    DNC_RX = re.compile(r"(call|phone|fone|कॉल|फोन|फ़ोन)\s*(mat|मत|na|ना|nahi|नहीं)\s*(karo|kariye|karna|kijiye|करो|करिए|करना|कीजिए)|"
+                        r"(dobara|phir se|दोबारा|फिर से)\s*(call|phone|कॉल|फोन|फ़ोन)\s*(mat|मत|nahi|नहीं|na|ना)|"
+                        r"(aise|aisi|ye|yeh|ऐसे|ऐसी|ये|यह)\s*(calls?|कॉल(्स)?|फोन|फ़ोन)\s*(nahi|नहीं|mat|मत)|"
+                        r"don'?t call|stop calling|never call|remove (my|this) number|number (hata|हटा)|"
+                        r"(list|लिस्ट) se (hata|हटा)", re.I)
+    NOT_NOW_RX = re.compile(r"abhi|अभी|baad|बाद|sham|shaam|शाम|subah|सुबह|\bkal\b|(?<![\u0900-\u097F])कल(?![\u0900-\u097F])|"
+                            r"baje|बजे|ghante|घंटे|minute|मिनट|later|tomorrow|evening|morning|busy|बिज़ी|बिजी", re.I)
+    NOT_ORDERING_RX = re.compile(r"stock (full|hai|bhara|pada)|stocked|stock mein hoon|order nahi|nahi chahiye|"
+                                 r"zarurat nahi|jarurat nahi|need nothing|don'?t need|not ordering|no order|"
+                                 r"स्टॉक (फुल|है|भरा|पड़ा)|ऑर्डर नहीं|नहीं चाहिए|ज़रूरत नहीं|जरूरत नहीं", re.I)
+    COMPETITOR_RX = re.compile(r"competit|dusri company|doosri company|other company|दूसरी कंपनी|buy \d+ get \d+|"
+                               r"\d+ ke saath \d+|dabur|bajaj|emami|patanjali|fortune|dhara|godrej|"
+                               r"navratna|himalaya|डाबर|बजाज|इमामी|पतंजलि", re.I)
+    DISCOUNT_RX = re.compile(r"discount|scheme|offer|sasta|saste|kam kar|kam karo|rate kam|daam kam|price kam|margin|"
+                             r"chhoot|chhut|free|bonus|deal|mehnga|mahanga|costly|expensive|"
+                             r"डिस्काउंट|स्कीम|ऑफर|सस्ता|सस्ते|कम कर|रेट कम|दाम कम|मार्जिन|छूट|फ्री|मुफ्त|बोनस|महंगा|महँगा",
+                             re.I)
+    MARKET_RX = re.compile(r"competit|company|compan|dabur|bajaj|emami|patanjali|\bhul\b|fortune|dhara|sundrop|godrej|"
+                           r"navratna|clinic|himalaya|kpl|customer|grahak|demand|maang|bikta|bik raha|bik rahi|bikri|sell|"
+                           r"chal raha|chal rahi|chalta|nahi chal|slow|stock|bhara|pada hai|already|enough|rate|price|daam|"
+                           r"launch|naya|market|bazaar|season|festival|tyohar|shaadi|garmi|sardi|barish|paisa|money|tight|"
+                           r"udhaar|udhar|credit|payment|ग्राहक|कस्टमर|कंपनी|मांग|माँग|बिक|चल रहा|चल रही|चलता|नहीं चल|स्टॉक|"
+                           r"भरा|पड़ा है|दाम|रेट|बाज़ार|बाजार|नया|त्योहार|शादी|गर्मी|सर्दी|बारिश|पैसा|पैसे|उधार|पेमेंट", re.I)
+    SIZE_WORDS_RX = re.compile(r"chhot|chot|bada|badi|bade|bara|small|big|large|chhoti|छोट|बड़|बडा|बडी|aadha|adha|half|आधा")
 
     def hear(self, text: str) -> dict | None:
         """Called by the agent loop for every retailer utterance. If it is a plain explicit yes right after the
@@ -124,6 +161,9 @@ class CallSession:
         prev = self.retailer_turn
         self.retailer_turn += 1
         self.last_retailer_text = text
+        self.replied_to = " ".join(self.agent_since_retailer) or self.last_agent_text
+        self.agent_since_retailer = []
+        self._track_suggestion_reply(text)
         self.recent_retailer = (self.recent_retailer + [text])[-3:]
         brands = self.resolver._brand_of(_norm(text))
         self.heard_brands |= brands
@@ -141,6 +181,71 @@ class CallSession:
 
     def _live(self) -> bool:
         return self.last_retailer_text is not None
+
+    def note_agent(self, text: str) -> None:
+        """Every line the agent speaks. Guards judge a retailer's "haan" / "10" against what it answered."""
+        self.last_agent_text = text
+        self.agent_since_retailer.append(text)
+        tl = text.lower()
+        for l in self.reco.replenish:
+            p = self.repo.products[l.sku_id]
+            n = p.pack_size.split()[0]
+            if l.sku_id not in self.pitched and p.product_name.lower() in tl and re.search(rf"(?<![\d.]){n}(?![\d.])", tl):
+                self.pitched.append(l.sku_id)
+                self.pitch_pending = l.sku_id
+
+    # retailer asking for suggestions: "मैं usually क्या मंगाता हूँ?", "kuch recommend karo", "कौन से products हैं?"
+    RECO_ASK_RX = re.compile(r"suggest|recommend|usually|normally|hamesha|aksar|aap (batao|bataiye|bolo)|"
+                             r"kya (lu|loon|lun|le lu|mangwa|manga|mangata|mangati|leta|leti)|aur kya (hai|hain|doge|de)|"
+                             r"kya (naya|chal raha|bik raha)|kaun se (product|item|saman|maal)|pichli baar kya|"
+                             r"what (do|should) i|what else|what do you have|सुझा|आप (बताओ|बताइए|बोलो)|"
+                             r"क्या (लूँ|लूं|मंगा|मँगा|लेता|लेती)|कौन से (product|प्रोडक्ट|आइटम|सामान|माल)|पिछली बार क्या|"
+                             r"और क्या (है|हैं)", re.I)
+
+    def _track_suggestion_reply(self, text: str) -> None:
+        """Business rule in code: a suggestion turned down (or ignored for their own items) ends suggestions for the
+        call, so the retailer is asked what THEY need instead of hearing a list. Asking for ideas re-opens them."""
+        sku, self.pitch_pending = self.pitch_pending, None
+        if self.RECO_ASK_RX.search(text):
+            if self.suggestions_off or len(self.pitched) >= self.pitch_budget:
+                self.pitch_budget = len(self.pitched) + 3
+            self.suggestions_off = False
+            return
+        if not sku:
+            return
+        brand = self.repo.products[sku].brand.lower()
+        named = self.resolver._brand_of(_norm(text))
+        verdict = classify_confirmation(text.lower())
+        accepted = (brand in named or verdict == "yes"
+                    or (verdict != "no" and spoken_numbers(text, include_pack_sizes=False) and not named - {brand}))
+        if not accepted:
+            self.suggestions_off = True
+            self.emit("decision", decision="suggestions_stopped", sku_id=sku, product=self.repo.products[sku].label,
+                      reason="retailer declined: ask what they need; suggest again only if they ask")
+
+    def pitch_note(self) -> str | None:
+        """Which due item to suggest next, tracked in code: the LLM loses count and re-pitches the same items."""
+        if not self.verified or self.readback_turn is not None or self.ended:
+            return None
+        heard = " ".join(self.recent_retailer)
+        if self.NOT_ORDERING_RX.search(heard) and not self.cart:
+            return "retailer says they are not ordering / stocked up: don't suggest products"
+        if self.suggestions_off:
+            return ("retailer turned the suggestion down: don't suggest anything else; ask what they need today "
+                    "(suggest again only if they ask for ideas)")
+        due = [l for l in self.reco.replenish if l.stock > 0]
+        if not due:
+            return None
+        done = [l for l in due if l.sku_id in self.pitched]
+        left = [l for l in due if l.sku_id not in self.pitched and l.sku_id not in self.cart]
+        if len(done) >= self.pitch_budget or not left:
+            return "due suggestions done: don't suggest more due items; ask if they need anything else"
+        nxt = left[0]
+        note = (f"next due item, only when the retailer has nothing pending: {nxt.label} (they took {nxt.last_qty} "
+                f"last time, {nxt.days_since} days ago; propose {nxt.suggested_qty}; say it naturally in the reply language)")
+        if done:
+            note += "; already suggested, never repeat: " + ", ".join(l.label for l in done)
+        return note
 
     def __post_init__(self):
         self.retailer = self.repo.retailers[self.retailer_id]
@@ -238,7 +343,13 @@ class CallSession:
         if sku_id not in self.repo.products:
             return {"status": "error", "message": f"Unknown SKU '{sku_id}'. Use find_product first."}
         p = self.repo.products[sku_id]
+        if source == "requested" and self._live() and p.brand.lower() not in self.heard_brands:
+            # not named by the retailer: at best they agreed to our pitch -> judge (and record) it as a suggestion
+            c = self.reco.cross_sell
+            source = "cross_sell" if c and c.sku_id == sku_id else "suggested"
         if (g := self._provenance(p, source)):
+            return g
+        if (g := self._variant_said(p, source)) or (g := self._size_said(p, source)):
             return g
         q = to_selling_units(quantity, unit, p)
         if q.status != "ok":
@@ -461,6 +572,11 @@ class CallSession:
             it, wants_human_callback = "complaint", True
         if it not in ("complaint", "escalation", "market_insight", "discount_request"):
             return {"status": "error", "message": "issue_type must be complaint|escalation|market_insight|discount_request"}
+        if (g := self._issue_raised(it)):
+            return g
+        dup = next((t for t in self.tasks if t.get("subtype") == it), None)
+        if dup and it != "escalation":
+            return {"status": "recorded", "ticket_id": dup["task_id"], "message": "Already noted earlier in this call."}
         task_type = "market_insight" if it in ("market_insight", "discount_request") else it
         task = self._task(task_type, subtype=it, details=details, wants_human_callback=bool(wants_human_callback),
                           route_to=f"{self.retailer.distributor_id} sales rep / ASM")
@@ -474,7 +590,33 @@ class CallSession:
                "discount_request": "Discount request noted for the sales team. Do NOT promise anything."}[it]
         return {"status": "recorded", "ticket_id": task["task_id"], "message": msg}
 
+    def _issue_raised(self, it: str) -> dict | None:
+        """Complaint / discount tickets go to the sales team: only file them if the retailer's own words raise one
+        (the LLM otherwise logs order notes as complaints). Fail-open for regional scripts we don't parse."""
+        rxs = {"complaint": [self.COMPLAINT_RX], "discount_request": [self.DISCOUNT_RX],
+               "market_insight": [self.MARKET_RX, self.DISCOUNT_RX, self.COMPLAINT_RX]}.get(it)
+        heard = " ".join(self.recent_retailer)
+        if rxs is None or not self._live() or any(rx.search(heard) for rx in rxs) or re.search(r"[\u0980-\u0DFF]", heard):
+            return None
+        what = {"complaint": "a complaint", "discount_request": "a discount or scheme",
+                "market_insight": "any market or competitor information"}[it]
+        if it == "complaint":
+            self.emit("decision", decision="blocked_issue", issue_type=it, reason="no complaint words yet: asked to describe")
+            return {"status": "not_raised", "message": "Their words don't show a complaint yet. If they are unhappy "
+                    "about a past order or service, ask what went wrong, then file it with their description."}
+        self.emit("decision", decision="blocked_issue", issue_type=it,
+                  reason=f"retailer didn't raise {what}: no ticket filed")
+        return {"status": "not_raised",
+                "message": f"The retailer did not raise {what} in their own words. Don't file it; "
+                           "continue the conversation from where it was."}
+
     def set_do_not_call(self, reason: str = "") -> dict:
+        heard = " ".join(self.recent_retailer)
+        if self._live() and not self.DNC_RX.search(heard) and not re.search(r"[\u0980-\u0DFF]", heard):
+            # never called again = a lost customer: only on their own words (harness 9 Dec: a complaint became DNC)
+            self.emit("decision", decision="blocked_dnc", reason="retailer didn't ask not to be called")
+            return {"status": "not_raised", "message": "The retailer did not ask never to be called again. Don't set "
+                    "do-not-call. If they only can't talk now, offer a callback."}
         self.repo.add_dnc(self.retailer_id, self.call_id, reason)
         self.disposition = "DNC"
         self.emit("dnc", reason=reason)
@@ -517,13 +659,95 @@ class CallSession:
         if q in said or float(units) in said:
             return None
         if (classify_confirmation(last.lower()) == "yes"
-                and (q in spoken_numbers(self.last_agent_text) or float(units) in spoken_numbers(self.last_agent_text))):
+                and (q in spoken_numbers(self.replied_to) or float(units) in spoken_numbers(self.replied_to))):
             return None   # "haan" to a number we just proposed (suggestion or stock-capped offer)
         self.emit("decision", decision="blocked_unsaid_qty", sku_id=p.sku_id, product=p.label,
                   reason=f"{quantity} not among numbers the retailer said {sorted(said)[:6]}")
         return {"status": "quantity_not_said",
                 "message": f"The retailer did not say {quantity}. Use exactly the number they said. If you want to "
                            "suggest a different quantity, ask them first and wait for their answer."}
+
+    _UNIT_RX = r"(ml|mili|मिली|एमएल|ltr|litre|liter|lit|l|लीटर|kg|kilo|किलो|gm|gram|grams|g|ग्राम)"
+    _BIG_UNITS = {"ltr", "litre", "liter", "lit", "l", "लीटर", "kg", "kilo", "किलो"}
+
+    @classmethod
+    def _base_size(cls, pack_size: str) -> float:
+        n, u = pack_size.split()[0], pack_size.split()[-1].lower()
+        return float(n) * (1000 if u in cls._BIG_UNITS else 1)
+
+    def _sizes_mentioned(self, texts: list[str], line_sizes: set[float]) -> set[float]:
+        """Pack sizes (in ml/g) in these texts: '500 ml', '1 L', 'ek litre', 'आधा लीटर', or a bare '500' that is
+        one of this product's sizes (bare numbers under 10 are quantities, not sizes)."""
+        out: set[float] = set()
+        word = r"[\w\u0900-\u097F.]+"
+        for t in texts:
+            tl = (t or "").lower()
+            for m in re.finditer(rf"(\d+(?:\.\d+)?)\s*{self._UNIT_RX}(?![\w\u0900-\u097F])", tl):
+                out.add(float(m.group(1)) * (1000 if m.group(2) in self._BIG_UNITS else 1))
+            for m in re.finditer(rf"({word})\s+{self._UNIT_RX}(?![\w\u0900-\u097F])", tl):
+                w = m.group(1)
+                n = 0.5 if w in ("aadha", "adha", "half", "आधा") else spoken_numbers(w) and min(spoken_numbers(w))
+                if n:
+                    out.add(n * (1000 if m.group(2) in self._BIG_UNITS else 1))
+            out |= {n for n in spoken_numbers(tl, include_pack_sizes=False) if n >= 10 and n in line_sizes}
+        return out
+
+    DEFAULT_LINE = {"Parachute": "Parachute Coconut Oil"}   # plain "Parachute" = coconut oil (as the resolver)
+
+    def _variant_said(self, p, source: str) -> dict | None:
+        """The retailer's words must pick this product line, not just the brand: "Parachute 200 ml" is coconut oil,
+        never Advansed Aloe Vera (harness 9 Dec). Same rule as pack size: they say it, or we ask."""
+        if source != "requested" or not self._live() or p.sku_id in self.cart:
+            return None
+        names = sorted({q.product_name for q in self.repo.products.values() if q.brand == p.brand})
+        if len(names) < 2:
+            return None
+        heard = " ".join(self.recent_retailer)
+        if re.search(r"[\u0980-\u0DFF]", self.last_retailer_text or "") or any(w in heard.lower() for w in self.REPEAT_WORDS):
+            return None
+        lines = {n: self.resolver._lines_of(_norm(n)) for n in names}
+        mine = lines[p.product_name]
+        shared = set().union(*(v for n, v in lines.items() if n != p.product_name))
+        distinct = (mine - shared) or mine
+        said = set().union(*(self.resolver._lines_of(_norm(t)) for t in self.recent_retailer + [self.replied_to]))
+        others_said = said & set().union(*(((v - mine) or v) for n, v in lines.items() if n != p.product_name))
+        if distinct & said or (self.DEFAULT_LINE.get(p.brand) == p.product_name and not others_said):
+            return None
+        brand_skus = [q for q in self.repo.products.values() if q.brand == p.brand]
+        sizes = self._sizes_mentioned(self.recent_retailer + [self.replied_to], {self._base_size(q.pack_size) for q in brand_skus})
+        fits = {q.product_name for q in brand_skus if self._base_size(q.pack_size) in sizes}
+        if fits == {p.product_name}:
+            return None   # "Saffola 5 litre": only Saffola Gold comes in 5 L
+        options = [n for n in names if (not fits or n in fits) and any(
+            self._available(q.sku_id) > 0 for q in brand_skus if q.product_name == n)]
+        self.emit("decision", decision="variant_not_said", sku_id=p.sku_id, product=p.label,
+                  reason=f"retailer said {p.brand}, not which one; options {', '.join(options)}")
+        return {"status": "variant_not_said", "options": options,
+                "message": f"The retailer said {p.brand} but not which product. Ask which one ({', '.join(options)}); "
+                           "don't pick one yourself."}
+
+    def _size_said(self, p, source: str) -> dict | None:
+        """A product the retailer names must be in a pack size they said (or picked from sizes we offered).
+        Stops the LLM choosing "Parachute 500 ml" when the retailer only said "Parachute"."""
+        if source != "requested" or not self._live() or p.sku_id in self.cart:
+            return None
+        line = [q for q in self.repo.products.values() if q.product_name == p.product_name]
+        if len(line) < 2:
+            return None
+        last = self.last_retailer_text or ""
+        heard = " ".join(self.recent_retailer)
+        if re.search(r"[\u0980-\u0DFF]", last) or any(w in heard.lower() for w in self.REPEAT_WORDS):
+            return None   # regional script we don't parse, or "same as last time": the read-back is the net
+        mine = self._base_size(p.pack_size)
+        said = self._sizes_mentioned(self.recent_retailer + [self.replied_to], {self._base_size(q.pack_size) for q in line})
+        if mine in said or (not said and self.SIZE_WORDS_RX.search(heard.lower())):
+            return None   # said it, picked it from our options, or "chhota/bada wala" (we don't map those)
+        options = [q.pack_size for q in sorted(line, key=lambda q: self._base_size(q.pack_size)) if self._available(q.sku_id) > 0]
+        self.emit("decision", decision="pack_size_not_said", sku_id=p.sku_id, product=p.label,
+                  reason=f"retailer didn't say {p.pack_size}; options {', '.join(options)}")
+        return {"status": "pack_size_not_said", "pack_sizes_in_stock": options,
+                "message": f"The retailer did not say which pack size of {p.product_name}. Ask them "
+                           f"({' or '.join(options)}); don't pick one yourself."}
 
     def _box_as_pieces(self, p, quantity) -> dict | None:
         """Retailer said "2 box Parachute" and the LLM set 2 pieces: never accept a case count as pieces."""
@@ -555,10 +779,13 @@ class CallSession:
         last = (self.last_retailer_text or "").lower()
         if source == "requested" and p.brand.lower() in self.heard_brands:
             return None
-        if source != "requested" and (classify_confirmation(last) == "yes" or p.brand.lower() in last
-                                      or any(w in last for w in self.REPEAT_WORDS)):
+        pitched = p.brand.lower() in self.replied_to.lower()
+        verdict = classify_confirmation(last)
+        if source != "requested" and (p.brand.lower() in last or any(w in last for w in self.REPEAT_WORDS)
+                                      or (pitched and (verdict == "yes" or (verdict != "no" and spoken_numbers(last))))):
             return None
-        self.emit("decision", decision="blocked_unrequested", sku_id=p.sku_id, product=p.label, source=source)
+        self.emit("decision", decision="blocked_unrequested", sku_id=p.sku_id, product=p.label, source=source,
+                  reason="retailer has not named it or said yes to it")
         return {"status": "not_requested",
                 "message": "The retailer has not asked for or agreed to this product. Don't add it; if you want to, "
                            "suggest it and wait for their yes (then use source='suggested')."}

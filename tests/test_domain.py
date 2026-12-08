@@ -355,3 +355,147 @@ def test_no_hang_up_right_after_asking_a_question(repo, engine):
     s.hear("haan ji"); s.verify_identity(True)
     _run(agent, "order देना चाहते हैं।")
     assert not s.ended                              # the question stands; wait for the retailer
+
+
+# ------------------------------------------------------------------ 9 Dec: suggestions, pack size, tickets, DNC
+def _live(repo, engine, rid="R044"):
+    s = CallSession(repo, engine, rid)
+    s.hear("haan ji"); s.verify_identity(True); s.cross_sell_offered = True
+    return s
+
+
+def test_suggestion_needs_our_pitch_and_their_answer(repo, engine):
+    s = _live(repo, engine, "R074")
+    s.note_agent("क्या आपके पास 2 मिनट हैं?"); s.hear("हाँ")
+    assert s.set_order_line("P010", 14, source="suggested")["status"] == "not_requested"   # yes to "2 minutes"
+    s.note_agent("Saffola Oats 1 kg पिछली बार 23 लिए थे, 42 दिन हो गए। इस बार 14 भेज दूँ?"); s.hear("10")
+    assert s.set_order_line("P010", 10, source="suggested")["status"] == "ok"               # a number answers it
+    s.note_agent("Saffola Oats 500 g, इस बार 6 भेज दूँ?"); s.hear("Haan, 6 piece sahi hai")
+    out = s.set_order_line("P009", 6, source="requested")                                  # harness CS05: LLM
+    assert out["status"] in ("ok", "exceeds_stock"), out                                    # mislabelled an agreed
+    assert out["status"] != "ok" or s.cart["P009"].source == "suggested"                    # pitch: judged as one
+    s.note_agent("Parachute Coconut Oil 1 litre, 29 भेज दूँ?"); s.hear("नहीं")
+    assert s.set_order_line("P003", 29, source="suggested")["status"] == "not_requested"
+
+
+def test_pack_size_must_come_from_retailer(repo, engine):
+    """Voice call 8 Dec: retailer said only "Parachute", the LLM picked 500 ml."""
+    s = _live(repo, engine, "R074")
+    s.note_agent("कौन सा हेड ऑइल है?"); s.hear("Parachute.")
+    out = s.set_order_line("P001", 4)
+    assert out["status"] == "pack_size_not_said" and "200 ml" in out["pack_sizes_in_stock"]
+    s.note_agent("Parachute 200 ml, 500 ml या 1 litre?"); s.hear("500 वाला, 4 piece")
+    assert s.set_order_line("P001", 4)["status"] == "ok"
+    s = _live(repo, engine, "R027"); s.hear("Saffola Gold 1 L के 5 pack")
+    assert s.set_order_line("P007", 5)["status"] == "pack_size_not_said"                    # said 1 L, not 5 L
+    assert s.set_order_line("P006", 5)["status"] == "ok"
+    s = _live(repo, engine); s.hear("Saffola Gold 5 bhej do")                               # 5 = quantity or 5 L?
+    assert s.set_order_line("P007", 5)["status"] == "pack_size_not_said"
+    s = _live(repo, engine); s.hear("ek litre Parachute ke 6")
+    assert s.set_order_line("P003", 6)["status"] == "ok"
+    s = _live(repo, engine); s.hear("Livon Serum ke 3 bhej do")
+    assert s.set_order_line("P012", 3)["status"] == "pack_size_not_said"
+
+
+def test_tickets_only_for_what_retailer_raised(repo, engine):
+    """Voice calls 8 Dec: LLM filed 'retailer requested 7 packs' as a discount and an order note as a complaint."""
+    s = _live(repo, engine); s.hear("आपके पास कौन से products हैं?")
+    assert s.record_issue("discount_request", "requested 7 packs")["status"] == "not_raised"
+    assert s.record_issue("complaint", "asked for Livon")["status"] == "not_raised" and not s.tasks
+    s.hear("pichli baar 2 bottle toote aaye the")
+    assert s.record_issue("complaint", "2 broken bottles")["status"] == "recorded"
+    s.hear("कुछ discount मिलेगा क्या?")
+    assert s.record_issue("discount_request", "asked for discount")["status"] == "recorded"
+    s.hear("10% discount do, warna order nahi")
+    s.record_issue("discount_request", "insists on 10%")
+    assert [t["subtype"] for t in s.tasks].count("discount_request") == 1                  # one ticket per ask
+    s = _live(repo, engine); s.hear("Haan bhai, main hi hoon. Haan, 2 minute mil jaayenge.")   # harness 9 Dec
+    assert s.record_issue("market_insight", "Saffola Oats 1 kg out of stock")["status"] == "not_raised"
+    s.hear("is hafte stock bhara hai, aur competitor coconut oil pe buy 2 get 1 free de raha hai")
+    assert s.record_issue("market_insight", "competitor B2G1 on coconut oil")["status"] == "recorded"
+
+
+def test_dnc_phrases_flagged_but_not_callbacks():
+    from gtagent.agent.core import _DNC_RX, _NOT_NOW_RX
+    dnc = lambda t: bool(_DNC_RX.search(t)) and not _NOT_NOW_RX.search(t)
+    assert dnc("mujhe aise calls nahi chahiye") and dnc("मुझे ऐसे कॉल नहीं चाहिए") and dnc("dobara call mat karna")
+    assert not dnc("abhi call mat karo, shaam ko karna") and not dnc("haan bhej do")
+
+
+def test_product_line_must_come_from_retailer(repo, engine):
+    """Harness 9 Dec: "Parachute 200 ml" was set as Parachute Advansed Aloe Vera 200 ml."""
+    s = _live(repo, engine); s.hear("Parachute 500 ml 10 aur 200 ml 5 bhej do")
+    out = s.set_order_line("P005", 5)
+    assert out["status"] == "variant_not_said" and "Parachute Coconut Oil" in out["options"]
+    assert s.set_order_line("P002", 5)["status"] == "ok"                     # plain Parachute = coconut oil
+    s = _live(repo, engine); s.hear("Parachute aloe vera 200 ml ke 5")
+    assert s.set_order_line("P005", 5)["status"] == "ok"
+    s = _live(repo, engine); s.hear("Set Wet ke 6 bhej do")
+    assert s.set_order_line("P014", 6)["status"] == "variant_not_said"       # gel or deodorant?
+    s = _live(repo, engine, "R027"); s.hear("Saffola 5 litre wale 4")
+    assert s.set_order_line("P007", 4)["status"] != "variant_not_said"       # only Gold comes in 5 L
+
+
+def test_suggestions_stop_at_first_no_until_retailer_asks(repo, engine):
+    """User rule 9 Dec: suggest, and if they say no, ask what they want; suggest again only if they ask."""
+    s = _live(repo, engine, "R074")
+    due = s.reco.replenish
+    pitch = lambda l: s.note_agent(f"{repo.products[l.sku_id].product_name} {repo.products[l.sku_id].pack_size} "
+                                   f"पिछली बार {l.last_qty} लिए थे। इस बार {l.suggested_qty} भेज दूँ?")
+    assert due[0].label in s.pitch_note()
+    pitch(due[0]); s.hear("haan bhej do")                                  # yes -> next item, never a repeat
+    note = s.pitch_note()
+    assert due[1].label in note and f"never repeat: {due[0].label}" in note
+    pitch(due[1]); s.hear("nahi")                                          # no -> suggestions off
+    assert s.suggestions_off and "ask what they need" in s.pitch_note()
+    s.note_agent("ठीक है, आज क्या भेजना है?"); s.hear("Parachute 500 ml ke 10")
+    assert s.suggestions_off                                               # their own order doesn't re-open them
+    s.note_agent("10 Parachute 500 ml जोड़ दिए।"); s.hear("aur kya suggest karoge?")
+    assert not s.suggestions_off and due[2].label in s.pitch_note()        # asked -> next unseen item
+
+
+def test_own_request_instead_of_answer_ends_suggestions(repo, engine):
+    s = _live(repo, engine, "R074")
+    l = s.reco.replenish[0]
+    s.note_agent(f"{repo.products[l.sku_id].product_name} {repo.products[l.sku_id].pack_size}, {l.suggested_qty} भेज दूँ?")
+    s.hear("Nahi bhai, Parachute 500 ml chahiye, 10 piece")
+    assert s.suggestions_off
+    s = _live(repo, engine, "R074")
+    s.note_agent(f"{repo.products[l.sku_id].product_name} {repo.products[l.sku_id].pack_size}, {l.suggested_qty} भेज दूँ?")
+    s.hear("10 bhej do")                                                   # a different number = accepted
+    assert not s.suggestions_off
+
+
+def test_dnc_only_on_retailer_words(repo, engine):
+    """Harness 9 Dec: 'sales team se baat karwao, aaj order nahi karunga' was set as do-not-call."""
+    s = _live(repo, engine); s.hear("Haan, sales team se baat karwao. Aaj nayi order nahi karunga.")
+    assert s.set_do_not_call("wants sales team")["status"] == "not_raised" and s.disposition != "DNC"
+    s.hear("mujhe aise calls nahi chahiye, dobara call mat karna")
+    assert s.set_do_not_call("asked")["status"] == "recorded"
+
+
+def test_complaint_words_and_not_ordering(repo, engine):
+    s = _live(repo, engine); s.hear("pichli order mein Parachute 500ml ki galti hui thi")
+    assert s.record_issue("complaint", "wrong qty last order")["status"] == "recorded"
+    s = _live(repo, engine, "R074"); s.hear("is hafte stock full hai, abhi order nahi")
+    assert "don't suggest" in s.pitch_note()
+
+
+def test_no_hang_up_on_an_unconfirmed_cart(repo, engine):
+    """Harness 9 Dec: retailer ordered 10, agent said "धन्यवाद, शुभ दिन" and hung up."""
+    from gtagent.agent.core import Agent
+    from gtagent.agent.llm import ToolCall
+    s = CallSession(repo, engine, "R044")
+    agent = Agent(s, _ScriptedLLM("धन्यवाद जी, आपका दिन शुभ रहे।", [ToolCall("t1", "end_call", {"disposition": "NO_ORDER"})]))
+    s.hear("haan ji"); s.verify_identity(True)
+    s.hear("Parachute coconut oil 500 ml, 10 piece chahiye"); s.set_order_line("P001", 10)
+    _run(agent, "aur kuch nahi, bas yahi")                   # "nothing else" is not a cancellation
+    assert not s.ended and "P001" in s.cart
+    s.remove_order_line("P001")                              # a real cancel empties the cart first
+    _run(agent, "nahi, cancel karo sab")
+    assert s.ended
+
+
+def test_zero_width_runs_are_stripped():
+    from gtagent.agent.core import clean_speech
+    assert clean_speech("Par​​Parachute ​ ​ ​") == "ParParachute"
