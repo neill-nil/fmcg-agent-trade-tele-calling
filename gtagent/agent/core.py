@@ -38,6 +38,8 @@ _TOOL_WORDS = {t["function"]["name"].replace("_", "") for t in TOOLS}
 _HUMAN_RX = re.compile(r"\b(real|asli)\s+(sales\s*)?(rep|person|insaan|aadmi|banda)|\bhuman\b|insaan se|aadmi se baat|"
                        r"manager se|computer (nahi|se nahi)|\brobot\b|machine se|इंसान|आदमी से|असली", re.I)
 
+_DNC_RX, _NOT_NOW_RX = CallSession.DNC_RX, CallSession.NOT_NOW_RX
+
 
 def clean_speech(text: str) -> str:
     """Strip control tags / markdown / internal codes the model sometimes emits; this text goes to TTS."""
@@ -46,6 +48,7 @@ def clean_speech(text: str) -> str:
     text = re.sub(r"(\d)\.00?\b", r"\1", text)   # "₹2112.0" -> "₹2112" (TTS would say "point zero")
     text = re.sub(r"\([^)]*\)", "", text)
     text = re.sub(r"[*_#`]+", "", text)
+    text = re.sub(r"[\u200b\u200c\u200d\u2060\ufeff]+", "", text)   # zero-width runs (harness 9 Dec: "Par​​Parachute ​ ​ ​...")
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -102,7 +105,7 @@ class Agent:
     # ------------------------------------------------------------------ helpers
     def _log(self, role: str, text: str, **extra) -> None:
         if role == "agent":
-            self.s.last_agent_text = text   # lets code check a "haan" against the number we actually proposed
+            self.s.note_agent(text)   # lets code check a "haan" / "10" against what we actually proposed
         self.s.emit("transcript", role=role, text=text, lang=self.lang.current, **extra)
 
     def opening(self) -> str:
@@ -134,6 +137,12 @@ class Agent:
         if auto and auto.get("status") == "placed":
             tag += (f" (system: retailer confirmed the read-back; order {auto['order_id']} is PLACED. "
                     "Thank them in one line and call end_call.)")
+        if (note := self.s.pitch_note()):
+            tag += f" ({note})"
+        if CallSession.COMPETITOR_RX.search(user_text) and not any(t["type"] == "market_insight" for t in self.s.tasks):
+            tag += " (retailer shared competitor/market info: record_issue(market_insight) with it)"
+        if _DNC_RX.search(user_text) and not _NOT_NOW_RX.search(user_text):
+            tag += " (retailer asked never to be called again: call set_do_not_call, apologise, end_call)"
         if _HUMAN_RX.search(user_text):
             tag += " (retailer wants a human: call record_issue(escalation, wants_human_callback=true) now)"
         if switched:
@@ -178,7 +187,15 @@ class Agent:
             ended = False
             floor = res.text.endswith("?")   # asked a question -> retailer's turn, unless a tool needs explaining
             for tc in res.tool_calls:
-                if tc.name == "end_call" and res.text.endswith("?"):
+                if (tc.name == "end_call" and self.s.cart and not self.s.order
+                        and (tc.args or {}).get("disposition", "NO_ORDER").upper() in ("NO_ORDER", "ORDER_PLACED")):
+                    # hanging up on a live cart (harness 9 Dec: "10 piece chahiye" -> "धन्यवाद, शुभ दिन"). A real
+                    # cancellation empties the cart first (remove_order_line), so the decision is visible in the trace
+                    self.s.emit("decision", decision="end_blocked", reason="cart has items that were never confirmed")
+                    result = {"status": "error", "message": "The order has items that were never confirmed. Read back "
+                              "and ask for confirmation. Only if the retailer cancelled: remove_order_line each item, "
+                              "then end_call."}
+                elif tc.name == "end_call" and res.text.endswith("?"):
                     # asked the retailer something and hung up in the same breath: the question stands
                     self.s.emit("decision", decision="end_blocked", reason="asked a question in the same reply")
                     result = {"status": "awaiting_reply",
