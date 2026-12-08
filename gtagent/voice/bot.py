@@ -128,7 +128,7 @@ class AgentProcessor(FrameProcessor):
             async for seg in self.agent.respond(text, stt_lang=self._stt_lang, stt_prob=0.9 if self._stt_lang else None):
                 if self.agent.lang.current != self._tts_lang:
                     self._tts_lang = self.agent.lang.current
-                    await self.push_frame(TTSUpdateSettingsFrame(settings=tts_settings(self._tts_lang)))
+                    await self.push_frame(TTSUpdateSettingsFrame(delta=tts_settings(self._tts_lang)))  # delta=, not settings= (dict only)
                 await self.push_frame(TTSSpeakFrame(seg))
         except asyncio.CancelledError:
             pass
