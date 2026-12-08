@@ -1,0 +1,13 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/*.db
+runs/
+*.log
+# private working notes / challenge brief (not for the public repo)
+PLAN.md
+*.docx
+# local tool state
+.claude/

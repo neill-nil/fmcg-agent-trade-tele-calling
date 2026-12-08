@@ -1,0 +1,26 @@
+[project]
+name = "marico"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165.2",
+    "google-genai>=3.7.0",
+    "groq>=1.7.0",
+    "numpy>=2.5.5",
+    "openpyxl>=3.1.5",
+    "pandas>=3.1.2",
+    "pipecat-ai[sarvam,silero,webrtc]>=1.18.0",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "rapidfuzz>=3.14.7",
+    "uvicorn[standard]>=0.56.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
