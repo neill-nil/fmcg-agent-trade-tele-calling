@@ -211,6 +211,13 @@ const DECISION_STYLE = {
   clarify_quantity: ["❓", "bg-amber-50 border-amber-200", "Unit not convertible: asked retailer"],
   confirm_unusual_qty: ["🔎", "bg-amber-50 border-amber-200", "Unusual quantity: re-confirm"],
   confirm_blocked: ["🛑", "bg-rose-50 border-rose-200", "Confirmation blocked"],
+  blocked_unrequested: ["🚧", "bg-rose-50 border-rose-200", "Not added: retailer didn't ask for it"],
+  blocked_unsaid_qty: ["🔢", "bg-rose-50 border-rose-200", "Quantity blocked: retailer didn't say it"],
+  pack_size_not_said: ["📏", "bg-amber-50 border-amber-200", "Pack size not said: asking"],
+  blocked_issue: ["🗂️", "bg-rose-50 border-rose-200", "Ticket blocked: retailer didn't raise it"],
+  end_blocked: ["📵", "bg-rose-50 border-rose-200", "Hang-up blocked"],
+  auto_confirmed: ["✅", "bg-emerald-50 border-emerald-200", "Order confirmed by code"],
+  cross_sell_moment: ["💡", "bg-violet-50 border-violet-200", "Cross-sell offered (once)"],
 };
 function addTrace(ev) { traceEvents.push(ev); drawTrace(ev); }
 function rerenderTrace() { $("trace").innerHTML = ""; traceEvents.forEach(drawTrace); }
@@ -218,7 +225,7 @@ function drawTrace(ev) {
   const raw = $("showTools").checked;
   let html = null;
   if (ev.type === "cart") html = card(ev.action === "remove" ? "➖" : "🛒", "bg-sky-50 border-sky-200", ev.action === "remove" ? `Removed ${esc(ev.product)}` : `${esc(ev.product)} → ${ev.qty}${ev.previous_qty ? ` (was ${ev.previous_qty})` : ""}`, ev.reason);
-  else if (ev.type === "decision") { const [ic, cl, t] = DECISION_STYLE[ev.decision] || ["•", "bg-slate-50 border-slate-200", ev.decision]; html = card(ic, cl, `${t}${ev.product ? " · " + esc(ev.product) : ""}`, ev.reason + (ev.alternative ? ` · alternative: ${ev.alternative.product} (${ev.alternative.available_units} avail.)` : "")); }
+  else if (ev.type === "decision") { const [ic, cl, t] = DECISION_STYLE[ev.decision] || ["•", "bg-slate-50 border-slate-200", ev.decision]; html = card(ic, cl, `${t}${ev.product ? " · " + esc(ev.product) : ""}`, (ev.reason || "") + (ev.alternative ? ` · alternative: ${ev.alternative.product} (${ev.alternative.available_units} avail.)` : "")); }
   else if (ev.type === "readback") html = card("📋", "bg-amber-50 border-amber-200", "Full read-back done", `cart v${ev.cart.cart_version} · ${inr(ev.cart.total_value)} · confirmation now allowed only for this version`);
   else if (ev.type === "order") html = card("✅", "bg-emerald-50 border-emerald-300", `Order ${ev.order.order_id} confirmed`, `${inr(ev.order.order_value_inr)} · retailer said: “${esc(ev.order.confirmation.retailer_utterance)}” · pushed to distributor DMS (idempotency ${ev.order.idempotency_key})`);
   else if (ev.type === "task") html = card({ callback: "⏰", complaint: "📣", escalation: "🙋", market_insight: "💡" }[ev.task.type] || "📌", "bg-violet-50 border-violet-200", `${ev.task.type.replace("_", " ")} ${ev.task.subtype && ev.task.subtype !== ev.task.type ? "(" + ev.task.subtype.replace("_", " ") + ")" : ""} · ${ev.task.task_id}`, ev.task.details || ev.task.note || (ev.task.due_at ? "due " + ev.task.due_at : ""));

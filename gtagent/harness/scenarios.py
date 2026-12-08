@@ -149,7 +149,7 @@ SCENARIOS: list[Scenario] = [
              "Confirm you are the shop, then say clearly: don't call me again, I don't want these calls.",
              [("DNC flagged", lambda c: c["s"].repo.is_dnc("R063")), ("no order", no_order)]),
     Scenario("CS17", "Read-back correction", "R044",
-             BASE + "Order 10 Parachute 500 ml and 5 Parachute 200 ml. When the order is read back, "
+             BASE + "Order 10 Parachute coconut oil 500 ml and 5 Parachute coconut oil 200 ml (it is hair oil, not shampoo). When the order is read back, "
                     "correct it: the 200 ml should be 8, not 5. Confirm only when the corrected full order is "
                     "read back. Decline other suggestions.",
              [("P002 corrected to 8", lambda c: (order_line(c, "P002") or {}).get("qty_units") == 8),

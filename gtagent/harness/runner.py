@@ -93,6 +93,7 @@ async def run_one(sc: Scenario, lang: str, agent_router: Router, sim: Router, re
         "avg_turn_s": round(sum(m["total_s"] for m in turns) / max(len(turns), 1), 2),
         "transcript": [(e["role"], e["text"]) for e in s.events if e["type"] == "transcript"],
         "order": s.order, "tasks": s.tasks,
+        "events": [e for e in s.events if e["type"] not in ("metrics", "stt_partial")],   # tool trace for debugging
     }
 
 
