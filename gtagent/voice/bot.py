@@ -45,15 +45,26 @@ from gtagent import config
 from gtagent.agent.core import Agent
 from gtagent.agent.langdetect import LANG_CODES
 
-# Sarvam Bulbul has no Assamese voice (documented gap) -> closest available script/voice.
+# bulbul:v4-flash: Sarvam's low-latency TTS, ₹2/1K chars (v3 is ₹3). Voices are per-language; the
+# "shubh" talent covers Hindi + English, so the common Hindi<->English switch keeps one voice.
+# Malayalam/Odia have no native voice yet -> Hindi voice still synthesises them (tested).
+TTS_MODEL = "bulbul:v4-flash"
+VOICES = {
+    "hi-IN": "shubh_hi_customer", "en-IN": "shubh_en_narration_gentle", "mr-IN": "nilesh_mr_conversation",
+    "bn-IN": "arnab_bn_conversation", "gu-IN": "bhavik_gu_conversation", "pa-IN": "anand_pa_conversation",
+    "ta-IN": "vijay_ta_narration", "te-IN": "tarun_te_narration", "kn-IN": "chetan_kn_conversation",
+}
+DEFAULT_VOICE = VOICES["hi-IN"]
+# Assamese TTS is beta-gated on Sarvam (400 without access) -> closest script/voice.
 TTS_FALLBACK = {"as-IN": "bn-IN"}
 KEYTERMS = ["Parachute", "Saffola", "Saffola Gold", "Saffola Active", "Saffola Oats", "Masala Oats", "Nihar",
             "Livon", "Set Wet", "Marico", "Advansed", "Jasmine", "Aloe Vera", "Peanut Butter", "Hair Cream"]
 
 
-def tts_language(lang_name: str) -> Language:
+def tts_settings(lang_name: str, **extra) -> SarvamTTSService.Settings:
     code = LANG_CODES.get(lang_name, "en-IN")
-    return Language(TTS_FALLBACK.get(code, code))
+    code = TTS_FALLBACK.get(code, code)
+    return SarvamTTSService.Settings(language=Language(code), voice=VOICES.get(code, DEFAULT_VOICE), **extra)
 
 
 class AgentProcessor(FrameProcessor):
@@ -117,8 +128,7 @@ class AgentProcessor(FrameProcessor):
             async for seg in self.agent.respond(text, stt_lang=self._stt_lang, stt_prob=0.9 if self._stt_lang else None):
                 if self.agent.lang.current != self._tts_lang:
                     self._tts_lang = self.agent.lang.current
-                    await self.push_frame(TTSUpdateSettingsFrame(
-                        settings=SarvamTTSService.Settings(language=tts_language(self._tts_lang))))
+                    await self.push_frame(TTSUpdateSettingsFrame(settings=tts_settings(self._tts_lang)))
                 await self.push_frame(TTSSpeakFrame(seg))
         except asyncio.CancelledError:
             pass
@@ -139,7 +149,7 @@ async def run_voice_call(webrtc_connection, agent: Agent, on_done=None):
     )
     tts = SarvamTTSService(
         api_key=config.SARVAM_API_KEY,
-        settings=SarvamTTSService.Settings(model="bulbul:v3", voice="shubh", language=tts_language(lang0), pace=1.05),
+        settings=tts_settings(lang0, model=TTS_MODEL, pace=1.05),
     )
     vad = VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.4)))
     turns = UserTurnProcessor(user_turn_strategies=UserTurnStrategies(
