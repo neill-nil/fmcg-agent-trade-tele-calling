@@ -96,3 +96,35 @@ def to_selling_units(quantity, unit: str | None, product: Product) -> QtyResult:
         "needs_clarification",
         note=f"Unknown unit '{unit}'. Ask the retailer how many {product.selling_unit}s they want.",
     )
+
+
+# Spoken quantities as STT writes them: digits mostly, number words sometimes (Hindi, Hinglish, English).
+_NUM_WORDS = {
+    "ek": 1, "one": 1, "teen": 3, "three": 3, "char": 4, "chaar": 4, "four": 4, "paanch": 5, "panch": 5, "five": 5,
+    "chhe": 6, "chhah": 6, "che": 6, "six": 6, "saat": 7, "seven": 7, "aath": 8, "eight": 8, "nau": 9, "nine": 9,
+    "das": 10, "ten": 10, "gyarah": 11, "eleven": 11, "barah": 12, "baarah": 12, "twelve": 12, "terah": 13,
+    "chaudah": 14, "pandrah": 15, "fifteen": 15, "solah": 16, "satrah": 17, "atharah": 18, "unnis": 19,
+    "bees": 20, "twenty": 20, "pachees": 25, "pachchis": 25, "tees": 30, "thirty": 30, "chalis": 40, "chaalis": 40,
+    "forty": 40, "pachas": 50, "pachaas": 50, "fifty": 50, "sau": 100, "hundred": 100,
+    "एक": 1, "तीन": 3, "चार": 4, "पांच": 5, "पाँच": 5, "छह": 6, "छः": 6, "सात": 7, "आठ": 8, "नौ": 9, "दस": 10,
+    "ग्यारह": 11, "बारह": 12, "तेरह": 13, "चौदह": 14, "पंद्रह": 15, "सोलह": 16, "सत्रह": 17, "अठारह": 18,
+    "उन्नीस": 19, "बीस": 20, "पच्चीस": 25, "तीस": 30, "चालीस": 40, "पचास": 50, "सौ": 100,
+}
+# "do"/"दो" is also the verb "give" (bhej do) -> only a number when a unit follows it
+_DO_NUMBER = re.compile(r"\b(do|दो)\s+(piece|pieces|pc|pcs|पीस|packet|pack|पैकेट|box|dabba|डब्बा|bottle|बोतल|"
+                        r"dozen|darjan|दर्जन|kilo|किलो|litre|लीटर)", re.I)
+
+
+_PACK_RX = re.compile(r"\d+(?:\.\d+)?\s*(ml|l|ltr|litre|liter|g|gm|gram|grams|kg|मिली|लीटर|ग्राम)\b", re.I)
+
+
+def spoken_numbers(text: str, include_pack_sizes: bool = True) -> set[float]:
+    """Every number the retailer said in this text ("200 ml" pack sizes optional)."""
+    t = (text or "").lower()
+    if not include_pack_sizes:
+        t = _PACK_RX.sub(" ", t)
+    nums = {float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", t)}
+    nums |= {float(_NUM_WORDS[w]) for w in re.findall(r"[\w\u0900-\u097F]+", t) if w in _NUM_WORDS}
+    if _DO_NUMBER.search(t):
+        nums.add(2.0)
+    return nums

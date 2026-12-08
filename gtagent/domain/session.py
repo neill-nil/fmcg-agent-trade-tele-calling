@@ -22,7 +22,7 @@ from typing import Callable
 from gtagent import config
 from gtagent.data.repo import Repo
 from gtagent.domain.catalog import ProductResolver, _norm
-from gtagent.domain.units import to_selling_units
+from gtagent.domain.units import CASE_WORDS, spoken_numbers, to_selling_units
 from gtagent.reco.engine import RecoEngine, RetailerReco
 
 AFFIRMATIVE = [
@@ -97,6 +97,7 @@ class CallSession:
     heard_brands: set[str] = field(default_factory=set)
     cross_sell_offered: bool = False
     recent_retailer: list[str] = field(default_factory=list)
+    last_agent_text: str = ""
     clock_hhmm: str | None = None   # call's local time (set by the agent); callbacks must be after it
 
     COMPLAINT_RX = re.compile(r"galat|kam aay|kam mil|sirf \d+ (aaye|mile)|damage|toota|tuta|leak|late aay|der se|"
@@ -231,6 +232,8 @@ class CallSession:
                       reason=q.note, quantity=quantity, unit=unit)
             return {"status": q.status, "message": q.note}
         units = q.units
+        if (g := self._qty_said(p, quantity, units, source)):
+            return g
         avail = self._available(sku_id)
         if avail <= 0:
             info = self._product_info(sku_id)
@@ -477,6 +480,55 @@ class CallSession:
                 "trial_qty": c.trial_qty, "reason": c.reason,
                 "message": "Before the read-back, offer this ONCE in one short sentence with its reason. If they "
                            "decline, accept at once; then call read_back_order."}
+
+    def _qty_said(self, p, quantity, units: int, source: str) -> dict | None:
+        """The quantity must be one the retailer said (last 3 utterances; products allowed for "2 box ... 24 per
+        box"), or our suggestion they just said yes to. Stops the LLM swapping in its own suggested number.
+        Fail-open when no number is recognisable (e.g. regional number words): the read-back is the net."""
+        if not self._live() or (p.sku_id in self.cart and self.cart[p.sku_id].qty == units):
+            return None
+        last = self.last_retailer_text or ""
+        if (g := self._box_as_pieces(p, quantity)):
+            return g
+        if not spoken_numbers(last, include_pack_sizes=False) and re.search(r"[\u0980-\u0DFF]", last):
+            return None   # regional-script reply: we don't parse those number words yet -> read-back is the net
+        said = set().union(*(spoken_numbers(t) for t in self.recent_retailer)) if self.recent_retailer else set()
+        if not said:
+            return None
+        said |= {a * b for a in said for b in said}
+        try:
+            q = float(quantity)
+        except (TypeError, ValueError):
+            q = None
+        if q in said or float(units) in said:
+            return None
+        if (classify_confirmation(last.lower()) == "yes"
+                and (q in spoken_numbers(self.last_agent_text) or float(units) in spoken_numbers(self.last_agent_text))):
+            return None   # "haan" to a number we just proposed (suggestion or stock-capped offer)
+        self.emit("decision", decision="blocked_unsaid_qty", sku_id=p.sku_id, product=p.label,
+                  reason=f"{quantity} not among numbers the retailer said {sorted(said)[:6]}")
+        return {"status": "quantity_not_said",
+                "message": f"The retailer did not say {quantity}. Use exactly the number they said. If you want to "
+                           "suggest a different quantity, ask them first and wait for their answer."}
+
+    def _box_as_pieces(self, p, quantity) -> dict | None:
+        """Retailer said "2 box Parachute" and the LLM set 2 pieces: never accept a case count as pieces."""
+        try:
+            q = float(quantity)
+        except (TypeError, ValueError):
+            return None
+        for t in self.recent_retailer:
+            tl = t.lower()
+            if p.brand.lower() not in self.resolver._brand_of(_norm(tl)):
+                continue
+            for tok, word in re.findall(r"([\w\u0900-\u097F.]+)\s+([\w\u0900-\u097F]+)", tl):
+                if word in CASE_WORDS and q in spoken_numbers(tok):
+                    self.emit("decision", decision="clarify_quantity", sku_id=p.sku_id, product=p.label,
+                              reason=f"retailer said '{tok} {word}'; {quantity} is a case count, not pieces")
+                    return {"status": "needs_clarification",
+                            "message": f"The retailer said {tok} {word}, not {quantity} pieces. Ask how many pieces "
+                                       f"are in one {word}, then set the total pieces."}
+        return None
 
     REPEAT_WORDS = ("pichhli", "pichli", "last time", "same", "wahi", "vahi", "jaisa", "purana",
                     "पिछली", "वही", "जैसा", "पुराना")
