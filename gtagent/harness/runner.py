@@ -37,8 +37,10 @@ LANG_RULE = {
 
 
 def sim_router() -> Router:
-    return Router([GroqBackend("openai/gpt-oss-20b", extra={"reasoning_effort": "low", "include_reasoning": False}),
-                   GeminiBackend("gemini-3.1-flash-lite"), GeminiBackend("gemini-3.5-flash-lite")])
+    # qwen first: gpt-oss-20b intermittently returns empty lines, which ended calls early (false failures).
+    return Router([GroqBackend("qwen/qwen3.8-27b"),
+                   GroqBackend("openai/gpt-oss-20b", extra={"reasoning_effort": "low", "include_reasoning": False}),
+                   GeminiBackend("gemini-3.1-flash-lite")])
 
 
 async def simulate_line(sim: Router, sc: Scenario, s: CallSession, convo: list[dict], lang: str) -> str:
@@ -100,7 +102,8 @@ async def main(argv: list[str]) -> None:
     pool = [sc for sc in SCENARIOS if (not wanted or sc.sid in wanted)]
     if lang == "English" and not wanted:
         pool = [sc for sc in pool if sc.sid in EN_VARIANTS]
-    profile = "groq_only" if "--groq" in argv else ("voice" if "--voice-llm" in argv else "harness")
+    profile = ("groq_only" if "--groq" in argv else "voice" if "--voice-llm" in argv
+               else "fast" if "--fast" in argv else "balanced" if "--balanced" in argv else "harness")
 
     db = config.ROOT / "data" / "harness.db"
     build_db(db)                       # fresh state per run (stock holds, DNC updates...)

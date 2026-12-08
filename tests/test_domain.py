@@ -182,3 +182,74 @@ def test_short_reply_in_other_script_does_not_switch():
     st = LanguageState("Hindi")
     assert st.update("ਹਾਂਜੀ।") == ("Hindi", False)       # STT wrote Hindi "haanji" in Gurmukhi
     assert st.update("Gupta Stores ही है, बोलिए।")[0] == "Hindi"
+
+
+def test_llm_cannot_self_confirm(repo, engine):
+    """In a live call the yes must come from a retailer turn after the question, not the LLM's own args."""
+    s = CallSession(repo, engine, "R044")
+    s.hear("haan ji"); s.verify_identity(True); s.cross_sell_offered = True   # cross-sell tested separately
+    s.hear("Parachute 500 ml ke 15 piece")
+    assert s.set_order_line("P001", 15, "piece")["status"] == "confirm_unusual_quantity"
+    assert s.set_order_line("P001", 15, "piece", confirmed_unusual_quantity=True)["status"] == "awaiting_reply"
+    s.hear("haan 15 hi")
+    assert s.set_order_line("P001", 15, "piece", confirmed_unusual_quantity=True)["status"] == "ok"
+    s.read_back_order()
+    assert s.confirm_order("haan confirm")["status"] == "awaiting_reply"      # same breath as read-back
+    s.hear("ruko, ek minute")
+    assert s.confirm_order("haan ji confirm")["status"] == "not_confirmed"    # judged on real words
+    s.read_back_order()
+    assert s.hear("haan ji, confirm kar do")["status"] == "placed"
+
+
+def test_cart_lines_must_trace_to_retailer(repo, engine):
+    s = CallSession(repo, engine, "R044")
+    s.hear("haan ji"); s.verify_identity(True); s.cross_sell_offered = True   # cross-sell tested separately
+    s.hear("Parachute 500 ml ke 4 piece")
+    assert s.set_order_line("P013", 5, "piece")["status"] == "not_requested"           # Livon never mentioned
+    assert s.set_order_line("P013", 5, "piece", source="suggested")["status"] == "not_requested"
+    assert s.set_order_line("P001", 4, "piece")["status"] == "ok"
+    s.hear("haan bhej do")                                                              # agreed to a suggestion
+    assert s.set_order_line("P002", 2, "piece", source="suggested")["status"] == "ok"
+
+
+def test_cannot_end_as_order_placed_without_confirmation(repo, engine):
+    s = CallSession(repo, engine, "R044")
+    s.hear("haan ji"); s.verify_identity(True); s.cross_sell_offered = True   # cross-sell tested separately
+    s.hear("Parachute 500 ml ke 4 piece"); s.set_order_line("P001", 4, "piece")
+    assert s.end_call("ORDER_PLACED")["status"] == "error"
+    s.read_back_order()
+    assert s.hear("haan sahi hai, confirm")["status"] == "placed"
+    assert s.end_call("ORDER_PLACED")["disposition"] == "ORDER_PLACED"
+
+
+def test_plain_yes_after_readback_places_order_in_code(repo, engine):
+    s = CallSession(repo, engine, "R044")
+    s.hear("haan ji"); s.verify_identity(True); s.cross_sell_offered = True   # cross-sell tested separately
+    s.hear("Parachute 500 ml ke 4 piece"); s.set_order_line("P001", 4, "piece")
+    s.read_back_order()
+    assert s.hear("haan, confirm karo")["status"] == "placed"
+    assert s.order and s.order["lines"][0]["qty_units"] == 4
+
+
+def test_yes_with_changes_is_left_to_the_agent(repo, engine):
+    s = CallSession(repo, engine, "R044")
+    s.hear("haan ji"); s.verify_identity(True); s.cross_sell_offered = True   # cross-sell tested separately
+    s.hear("Parachute 500 ml ke 4 piece"); s.set_order_line("P001", 4, "piece")
+    s.read_back_order()
+    assert s.hear("haan, aur Nihar ke 5 bhi") is None and s.order is None
+
+
+def test_plain_parachute_means_coconut_oil(repo):
+    r = ProductResolver(repo.products).resolve("Parachute 200 ml")
+    assert r.status == "resolved" and r.sku_id == "P002"
+
+
+def test_cross_sell_offered_once_before_readback(repo, engine):
+    s = CallSession(repo, engine, "R003")
+    if not s.reco.cross_sell:
+        pytest.skip("no cross-sell idea for this retailer")
+    s.hear("haan ji"); s.verify_identity(True)
+    s.hear("Parachute 500 ml ke 12 piece"); s.set_order_line("P001", 12, "piece")
+    assert s.read_back_order()["status"] == "offer_cross_sell_first"
+    s.hear("nahi, bas itna hi")
+    assert s.read_back_order()["status"] == "ok"
