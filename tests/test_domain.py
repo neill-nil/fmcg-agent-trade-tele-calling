@@ -144,6 +144,13 @@ def test_confirmation_classifier():
     assert classify_confirmation("nahi, 500 ml wala 20 karo") == "no"
     assert classify_confirmation("hmm") == "unclear"
     assert classify_confirmation("சரி") == "yes"
+    # from a live call (8 Dec): each of these made the agent nag "please say clearly"
+    assert classify_confirmation("हाँ।") == "yes"                          # Devanagari full stop
+    assert classify_confirmation("जी नहीं, order confirm करिए।") == "yes"   # "no (nothing else), place it"
+    assert classify_confirmation("order देना चाहते हैं।") == "yes"
+    assert classify_confirmation("नहीं, confirm मत करो") == "no"
+    assert classify_confirmation("नहीं, Nihar 10 कर दो") == "no"           # a change, not a confirmation
+    assert classify_confirmation("order nahi dena hai") == "no"
 
 
 def test_dnc_flags(repo, engine):
@@ -295,3 +302,56 @@ def test_yes_to_our_offer_allows_our_number(repo, engine):
     s.last_agent_text = "सिर्फ 11 piece उपलब्ध हैं, 11 ले लें?"
     s.hear("theek hai, le lo")
     assert s.set_order_line("P002", 11, "piece")["status"] in ("ok", "confirm_unusual_quantity")
+
+
+def test_hindi_yes_with_full_stop_places_order(repo, engine):
+    s = CallSession(repo, engine, "R044")
+    s.hear("haan ji"); s.verify_identity(True); s.cross_sell_offered = True
+    s.hear("Parachute 500 ml ke 4 piece"); s.set_order_line("P001", 4, "piece")
+    s.read_back_order()
+    assert s.hear("हाँ।")["status"] == "placed"
+
+
+# ------------------------------------------------------------------ agent loop (scripted LLM, no API calls)
+class _ScriptedLLM:
+    def __init__(self, text, tool_calls=()):
+        self.text, self.tool_calls, self.calls = text, list(tool_calls), 0
+
+    async def complete(self, system, messages, tools, force_text=False):
+        from gtagent.agent.llm import LLMResult
+        self.calls += 1
+        tcs = [] if force_text else self.tool_calls
+        raw = {"role": "assistant", "content": self.text,
+               "tool_calls": [{"id": t.id, "type": "function",
+                               "function": {"name": t.name, "arguments": "{}"}} for t in tcs] or None}
+        return LLMResult(self.text, tcs, "scripted", 0.0, 0, raw)
+
+
+def _run(agent, text):
+    import asyncio
+
+    async def go():
+        return [seg async for seg in agent.respond(text)]
+    return asyncio.run(go())
+
+
+def test_call_closes_in_code_after_order_is_placed(repo, engine):
+    from gtagent.agent.core import Agent
+    s = CallSession(repo, engine, "R044")
+    agent = Agent(s, _ScriptedLLM("धन्यवाद, आपका ऑर्डर distributor को भेज दिया है। शुभ दिन!"))
+    s.hear("haan ji"); s.verify_identity(True); s.cross_sell_offered = True
+    s.hear("Parachute 500 ml ke 4 piece"); s.set_order_line("P001", 4, "piece")
+    s.read_back_order()
+    said = _run(agent, "हाँ।")                     # LLM thanks them but never calls end_call
+    assert said and s.order and s.ended and s.disposition == "ORDER_PLACED"
+
+
+def test_no_hang_up_right_after_asking_a_question(repo, engine):
+    from gtagent.agent.core import Agent
+    from gtagent.agent.llm import ToolCall
+    s = CallSession(repo, engine, "R044")
+    llm = _ScriptedLLM("क्या आप ऑर्डर देना चाहते हैं?", [ToolCall("t1", "end_call", {"disposition": "NO_ORDER"})])
+    agent = Agent(s, llm)
+    s.hear("haan ji"); s.verify_identity(True)
+    _run(agent, "order देना चाहते हैं।")
+    assert not s.ended                              # the question stands; wait for the retailer

@@ -29,6 +29,8 @@ AFFIRMATIVE = [
     "haan", "han", "haa", "ha ji", "haanji", "hanji", "ji haan", "ji", "theek", "thik", "ठीक", "हाँ", "हां", "हा",
     "जी", "bilkul", "बिल्कुल", "confirm", "कन्फर्म", "kar do", "kar dijiye", "kardo", "कर दो", "कर दीजिए",
     "bhej do", "bhej dijiye", "भेज दो", "भेज दीजिए", "yes", "yeah", "yep", "ok", "okay", "ओके", "sure",
+    "करिए", "कीजिए", "kariye", "kijiye", "दे दो", "de do", "dedo", "दीजिए", "dijiye", "देना है", "dena hai",
+    "देना चाहते", "dena chahte", "place", "प्लेस", "लगा दो", "laga do", "book", "बुक",
     "go ahead", "place it", "done", "chalega", "चलेगा", "sahi hai", "सही है", "पक्का", "pakka",
     "சரி", "ஆமா", "ஆமாம்", "అవును", "సరే", "ಹೌದು", "ಸರಿ", "അതെ", "ശരി", "होय", "हो", "બરાબર", "હા",
     "হ্যাঁ", "ঠিক আছে", "ହଁ", "ঠিক", "হয়",
@@ -40,14 +42,26 @@ NEGATIVE = [
 ]
 
 
+# explicit "place the order" instructions (stricter than AFFIRMATIVE: no bare "kar do", which also edits lines)
+CONFIRM_CMD = ["confirm", "कन्फर्म", "place", "प्लेस", "book", "बुक", "order de", "order दे", "ऑर्डर दे",
+               "order kar", "order कर", "ऑर्डर कर", "order laga", "order लगा", "ऑर्डर लगा"]
+
+
 def _has_any(text: str, words: list[str]) -> bool:
-    t = " " + re.sub(r"[^\w\sऀ-෿']", " ", text.lower()) + " "
+    t = re.sub(r"[।॥]", " ", text.lower())   # Devanagari danda sits inside the Indic range kept below
+    t = " " + re.sub(r"[^\w\sऀ-෿']", " ", t) + " "
     return any(f" {w} " in t or (len(w) > 3 and w in t) for w in words)
 
 
 def classify_confirmation(text: str) -> str:
-    """'yes' | 'no' | 'unclear'. Negation wins over affirmation ("haan, par ruko" -> no)."""
+    """'yes' | 'no' | 'unclear'. Negation wins over affirmation ("haan, par ruko" -> no), except a leading "no"
+    that answers "anything else?" followed by an explicit instruction to place it ("जी नहीं, order confirm करिए")."""
     if _has_any(text, NEGATIVE):
+        clauses = [c for c in re.split(r"[,;!?।॥.]+", text) if c.strip()]
+        last = clauses[-1] if clauses else ""
+        if (len(clauses) > 1 and _has_any(last, CONFIRM_CMD) and not _has_any(last, NEGATIVE)
+                and not re.search(r"\d", last)):
+            return "yes"
         return "no"
     if _has_any(text, AFFIRMATIVE):
         return "yes"

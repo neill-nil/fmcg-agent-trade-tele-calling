@@ -124,6 +124,7 @@ class Agent:
     async def respond(self, user_text: str, stt_lang: str | None = None,
                       stt_prob: float | None = None) -> AsyncIterator[str]:
         t0 = time.perf_counter()
+        rev0 = self.s.order_revision
         auto = self.s.hear(user_text)
         lang, switched = self.lang.update(user_text, stt_lang, stt_prob)
         self._log("retailer", user_text, switched=switched)
@@ -177,14 +178,20 @@ class Agent:
             ended = False
             floor = res.text.endswith("?")   # asked a question -> retailer's turn, unless a tool needs explaining
             for tc in res.tool_calls:
-                result = self.s.call_tool(tc.name, tc.args)
+                if tc.name == "end_call" and res.text.endswith("?"):
+                    # asked the retailer something and hung up in the same breath: the question stands
+                    self.s.emit("decision", decision="end_blocked", reason="asked a question in the same reply")
+                    result = {"status": "awaiting_reply",
+                              "message": "You just asked the retailer a question. Wait for their answer."}
+                else:
+                    result = self.s.call_tool(tc.name, tc.args)
                 st = result.get("status")
                 if st not in ("awaiting_reply", "not_requested") and (tc.name in _NARRATE_TOOLS or st not in _BENIGN):
                     floor = False   # awaiting_reply = it confirmed in the same breath; the question stands
                 if tc.name == "verify_identity":
                     result = self._attach_brief(result)
                 if tc.name == "end_call":
-                    ended = True
+                    ended = self.s.ended
                 self.messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name,
                                       "content": json.dumps(result, ensure_ascii=False),
                                       "_native_gemini": native})
@@ -209,6 +216,9 @@ class Agent:
             line = FALLBACK_LINE.get(lang, FALLBACK_LINE["English"])
             self._log("agent", line, fallback=True)
             yield line
+        if self.s.order_revision > rev0 and spoke_any and not self.s.ended:
+            # order placed this turn and the agent has thanked them: close in code, the LLM often forgets end_call
+            self.s.end_call("ORDER_PLACED", "closed by system after the confirmed order")
         self._compact_history()
         self.turn_metrics.append({"turn": len(self.turn_metrics) + 1, "first_text_s": round(first_audio_s or 0, 3),
                                   "total_s": round(time.perf_counter() - t0, 3), "llm_calls": backends,
