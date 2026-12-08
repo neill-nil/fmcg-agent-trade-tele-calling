@@ -21,7 +21,7 @@ from typing import Callable
 
 from gtagent import config
 from gtagent.data.repo import Repo
-from gtagent.domain.catalog import ProductResolver
+from gtagent.domain.catalog import ProductResolver, _norm
 from gtagent.domain.units import to_selling_units
 from gtagent.reco.engine import RecoEngine, RetailerReco
 
@@ -87,6 +87,45 @@ class CallSession:
     ended: bool = False
     events: list[dict] = field(default_factory=list)
     started_at: str = field(default_factory=lambda: datetime.now(config.IST).isoformat(timespec="seconds"))
+    # What the retailer actually said. Confirmations must come from a retailer turn AFTER the agent asked,
+    # never from the LLM in the same breath (it will happily ask "confirm?" and confirm it itself).
+    retailer_turn: int = 0
+    last_retailer_text: str | None = None
+    readback_turn: int | None = None
+    unusual_asked: dict[str, int] = field(default_factory=dict)
+    offered_units: dict[str, int] = field(default_factory=dict)   # stock-capped qty we offered (retailer chose it)
+    heard_brands: set[str] = field(default_factory=set)
+    cross_sell_offered: bool = False
+    recent_retailer: list[str] = field(default_factory=list)
+    clock_hhmm: str | None = None   # call's local time (set by the agent); callbacks must be after it
+
+    COMPLAINT_RX = re.compile(r"galat|kam aay|kam mil|sirf \d+ (aaye|mile)|damage|toota|tuta|leak|late aay|der se|"
+                              r"expired|shikayat|complaint|wrong|short|गलत|कम आ|टूट|शिकायत|देर से", re.I)
+
+    def hear(self, text: str) -> dict | None:
+        """Called by the agent loop for every retailer utterance. If it is a plain explicit yes right after the
+        read-back of an unchanged cart, the order is placed HERE, by code: the single most important step of
+        the call does not depend on the LLM remembering to call confirm_order."""
+        prev = self.retailer_turn
+        self.retailer_turn += 1
+        self.last_retailer_text = text
+        self.recent_retailer = (self.recent_retailer + [text])[-3:]
+        brands = self.resolver._brand_of(_norm(text))
+        self.heard_brands |= brands
+        t = text.lower()
+        if (self.cart and self.readback_turn == prev and self.readback_version == self.cart_version
+                and not (self.order and self.order.get("cart_version") == self.cart_version)
+                and classify_confirmation(t) == "yes" and not brands and not re.search(r"\d", t)
+                and len(t.split()) <= 10):
+            res = self.confirm_order(text)
+            if res.get("status") == "placed":
+                self.emit("decision", decision="auto_confirmed", reason="explicit yes right after read-back",
+                          reply=text)
+            return res
+        return None
+
+    def _live(self) -> bool:
+        return self.last_retailer_text is not None
 
     def __post_init__(self):
         self.retailer = self.repo.retailers[self.retailer_id]
@@ -184,6 +223,8 @@ class CallSession:
         if sku_id not in self.repo.products:
             return {"status": "error", "message": f"Unknown SKU '{sku_id}'. Use find_product first."}
         p = self.repo.products[sku_id]
+        if (g := self._provenance(p, source)):
+            return g
         q = to_selling_units(quantity, unit, p)
         if q.status != "ok":
             self.emit("decision", decision="clarify_quantity", sku_id=sku_id, product=p.label,
@@ -201,20 +242,30 @@ class CallSession:
         if units > avail:
             self.emit("decision", decision="blocked_exceeds_stock", sku_id=sku_id, product=p.label,
                       reason=f"requested {units} > available {avail}")
+            self.offered_units[sku_id] = avail
             return {"status": "exceeds_stock", "requested_units": units, "available_units": avail,
                     "message": f"Only {avail} available. Not changed. Ask whether to take {avail} now "
                                f"(rest can be followed up) or revise."}
         h = self.repo.history_line(self.retailer_id, sku_id)
         hist_max = max(h.last_qty, h.prev_qty, h.avg_monthly_qty) if h else 0
         unusual = (h and units > config.ANOMALY_QTY_MULTIPLE * hist_max) or (not h and units > 50)
+        if self.offered_units.get(sku_id) == units:
+            unusual = False   # they asked for more and accepted our stock cap: no mishearing risk
+        if unusual and confirmed_unusual_quantity and self._live() \
+                and self.unusual_asked.get(sku_id, self.retailer_turn) >= self.retailer_turn:
+            self.unusual_asked.setdefault(sku_id, self.retailer_turn)
+            self.emit("decision", decision="confirm_blocked", reason="unusual qty confirmed before retailer replied")
+            return {"status": "awaiting_reply",
+                    "message": "You asked the retailer to confirm this quantity. Wait for their answer."}
         if unusual and not confirmed_unusual_quantity:
+            self.unusual_asked.setdefault(sku_id, self.retailer_turn)
             self.emit("decision", decision="confirm_unusual_qty", sku_id=sku_id, product=p.label,
                       reason=f"{units} vs historical max {hist_max:g}")
             return {"status": "confirm_unusual_quantity", "requested_units": units,
                     "historical_max": hist_max,
                     "message": "Quantity is unusually high vs this shop's history (possible mishearing). "
-                               "Repeat the number to the retailer; if they confirm, call again with "
-                               "confirmed_unusual_quantity=true."}
+                               "Repeat the number to the retailer and WAIT for their answer; only after they confirm, "
+                               "call again with confirmed_unusual_quantity=true."}
         if units < p.moq:
             return {"status": "below_moq", "message": f"Minimum order is {p.moq}."}
 
@@ -265,7 +316,10 @@ class CallSession:
         view = self._cart_view()
         if not view["lines"]:
             return {"status": "empty", "message": "No items in the order yet."}
+        if (g := self._cross_sell_moment()):
+            return g
         self.readback_version = self.cart_version
+        self.readback_turn = self.retailer_turn
         self.emit("readback", cart=view)
         return {"status": "ok", **view,
                 "instruction": "Read EVERY line (product, pack size, quantity) and the total in rupees, then ask "
@@ -281,6 +335,12 @@ class CallSession:
             return {"status": "readback_required",
                     "message": "The order changed after the last read-back (or was never read back). "
                                "Call read_back_order and read the full updated order first."}
+        if self._live():
+            if self.readback_turn == self.retailer_turn:
+                self.emit("decision", decision="confirm_blocked", reason="no retailer reply since read-back")
+                return {"status": "awaiting_reply",
+                        "message": "You just read the order back. Stop and wait for the retailer's answer."}
+            retailer_reply = self.last_retailer_text   # judge what they actually said, not a paraphrase
         verdict = classify_confirmation(retailer_reply)
         if verdict != "yes":
             self.emit("decision", decision="confirm_blocked", reason=f"reply not an explicit yes ({verdict})",
@@ -357,6 +417,11 @@ class CallSession:
         except Exception:
             return {"status": "error", "message": "time_hhmm must be HH:MM (24h)"}
         lo, hi = config.CALLING_HOURS
+        if self.clock_hhmm and target == base:
+            nh, nm = [int(x) for x in self.clock_hhmm.split(":")]
+            if hh * 60 + mm < nh * 60 + nm + 30:
+                return {"status": "error", "message": f"It is {self.clock_hhmm} now; a callback must be at least "
+                                                      "30 minutes later. Ask the retailer for a time."}
         adjusted = False
         if t < lo:
             t, adjusted = lo, True
@@ -373,6 +438,10 @@ class CallSession:
         if self.ended:
             return {"status": "error", "message": "Call already ended."}
         it = (issue_type or "").lower()
+        if it == "escalation" and self.COMPLAINT_RX.search(" ".join(self.recent_retailer)):
+            # a callback about a bad delivery is a complaint ticket (routed to distributor/logistics), not just
+            # "wants a human": keeps complaint KPIs honest
+            it, wants_human_callback = "complaint", True
         if it not in ("complaint", "escalation", "market_insight", "discount_request"):
             return {"status": "error", "message": "issue_type must be complaint|escalation|market_insight|discount_request"}
         task_type = "market_insight" if it in ("market_insight", "discount_request") else it
@@ -394,9 +463,49 @@ class CallSession:
         self.emit("dnc", reason=reason)
         return {"status": "recorded", "instruction": "Apologise, confirm they will not be called again, end the call."}
 
+    def _cross_sell_moment(self) -> dict | None:
+        """Business rule, decided in code: offer the ONE cross-sell exactly once, after the retailer's own items
+        and before the read-back, never after a complaint or escalation."""
+        c = self.reco.cross_sell
+        if (not self._live() or self.cross_sell_offered or not c or c.sku_id in self.cart
+                or any(t["type"] in ("complaint", "escalation") for t in self.tasks)):
+            return None
+        self.cross_sell_offered = True
+        p = self.repo.products[c.sku_id]
+        self.emit("decision", decision="cross_sell_moment", sku_id=c.sku_id, product=c.label, reason=c.reason)
+        return {"status": "offer_cross_sell_first", "product": c.label, "price_inr": p.price,
+                "trial_qty": c.trial_qty, "reason": c.reason,
+                "message": "Before the read-back, offer this ONCE in one short sentence with its reason. If they "
+                           "decline, accept at once; then call read_back_order."}
+
+    REPEAT_WORDS = ("pichhli", "pichli", "last time", "same", "wahi", "vahi", "jaisa", "purana",
+                    "पिछली", "वही", "जैसा", "पुराना")
+
+    def _provenance(self, p, source: str) -> dict | None:
+        """Every cart line must trace to the retailer: they named the brand (requested) or just agreed to the
+        agent's suggestion (suggested). Stops the LLM adding brief items nobody asked for."""
+        if not self._live():
+            return None
+        last = (self.last_retailer_text or "").lower()
+        if source == "requested" and p.brand.lower() in self.heard_brands:
+            return None
+        if source != "requested" and (classify_confirmation(last) == "yes" or p.brand.lower() in last
+                                      or any(w in last for w in self.REPEAT_WORDS)):
+            return None
+        self.emit("decision", decision="blocked_unrequested", sku_id=p.sku_id, product=p.label, source=source)
+        return {"status": "not_requested",
+                "message": "The retailer has not asked for or agreed to this product. Don't add it; if you want to, "
+                           "suggest it and wait for their yes (then use source='suggested')."}
+
     def end_call(self, disposition: str | None = None, summary: str = "") -> dict:
         if self.ended:
             return {"status": "already_ended"}
+        if (disposition or "").upper() == "ORDER_PLACED" and not self.order:
+            if self.cart:
+                self.emit("decision", decision="end_blocked", reason="ORDER_PLACED claimed but nothing confirmed")
+                return {"status": "error", "message": "No order has been placed. If the retailer said yes to the "
+                        "read-back, call confirm_order now; otherwise end with NO_ORDER."}
+            disposition = "NO_ORDER"
         if not self.order:
             self.repo.release(self.call_id)
         final = self.disposition or (disposition or "NO_ORDER").upper()

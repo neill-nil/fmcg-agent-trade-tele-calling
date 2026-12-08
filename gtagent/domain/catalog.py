@@ -138,6 +138,9 @@ class ProductResolver:
                 cands = base or cands
             if "saffola" in brands and "oil" in t and not ({"gold", "active"} & lines):
                 cands = [p for p in cands if p.category == "Edible oil"] or cands
+        if "parachute" in brands and not lines:
+            # trade usage: plain "Parachute 200 ml" means the flagship coconut oil, not an Advansed variant
+            cands = [p for p in cands if p.product_name.lower() == "parachute coconut oil"] or cands
         if not brands and not lines:
             # last resort: fuzzy over full labels
             scored = sorted(self.products.values(), key=lambda p: -fuzz.token_set_ratio(t, p.label.lower()))
