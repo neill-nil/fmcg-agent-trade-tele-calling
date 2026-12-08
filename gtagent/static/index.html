@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Marico GT AI Telecaller · Console</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Devanagari:wght@400;500&family=Noto+Sans+Tamil&display=swap" rel="stylesheet">
+<style>
+  body { font-family: Inter, "Noto Sans Devanagari", "Noto Sans Tamil", system-ui, sans-serif; }
+  .scroll-thin::-webkit-scrollbar { width: 6px; } .scroll-thin::-webkit-scrollbar-thumb { background:#cbd5e1; border-radius:3px; }
+  @keyframes pop { 0% { transform: scale(.96); background:#fef9c3 } 100% { transform: scale(1); } }
+  .pop { animation: pop .6s ease-out; }
+  @keyframes pulse-ring { 0% { box-shadow: 0 0 0 0 rgba(16,185,129,.6) } 100% { box-shadow: 0 0 0 14px rgba(16,185,129,0) } }
+  .speaking { animation: pulse-ring 1.2s infinite; }
+  .listening { animation: pulse-ring 1.2s infinite; filter: hue-rotate(160deg); }
+</style>
+</head>
+<body class="bg-slate-100 text-slate-800 h-screen flex flex-col overflow-hidden">
+
+<!-- Header -->
+<header class="bg-gradient-to-r from-blue-800 to-sky-600 text-white px-5 py-3 flex items-center gap-4 shadow">
+  <div class="w-9 h-9 rounded-lg bg-white/15 grid place-items-center font-bold">M</div>
+  <div>
+    <div class="font-semibold text-lg leading-tight">General Trade AI Telecaller</div>
+    <div class="text-xs text-sky-100">Agent console · retailer queue · live order capture · decision trace</div>
+  </div>
+  <div class="ml-auto flex items-center gap-2 text-xs">
+    <span class="bg-white/15 rounded-full px-3 py-1">Business date: 20 Nov 2026</span>
+    <span id="llmBadge" class="bg-white/15 rounded-full px-3 py-1">LLM: –</span>
+    <span id="latBadge" class="bg-white/15 rounded-full px-3 py-1">Response: –</span>
+    <button onclick="resetDemo()" class="bg-white/20 hover:bg-white/30 rounded-md px-3 py-1">Reset demo data</button>
+  </div>
+</header>
+
+<main class="flex-1 grid grid-cols-[300px_1fr_420px] gap-3 p-3 min-h-0">
+
+  <!-- LEFT: queue -->
+  <section class="bg-white rounded-xl shadow-sm flex flex-col min-h-0">
+    <div class="px-4 pt-3 pb-2 border-b">
+      <div class="font-semibold">Today's call queue</div>
+      <div class="text-xs text-slate-500">Ranked by value at risk · gated by DNC & stock</div>
+      <input id="qFilter" oninput="renderQueue()" placeholder="Filter by name / city / language" class="mt-2 w-full text-sm border rounded-md px-2 py-1" />
+    </div>
+    <div id="queue" class="flex-1 overflow-y-auto scroll-thin p-2 space-y-1"></div>
+  </section>
+
+  <!-- CENTER: call -->
+  <section class="flex flex-col gap-3 min-h-0">
+    <div id="profile" class="bg-white rounded-xl shadow-sm p-4 text-sm text-slate-500">Select a retailer from the queue.</div>
+
+    <div class="bg-white rounded-xl shadow-sm flex-1 flex flex-col min-h-0">
+      <div class="flex items-center gap-3 px-4 py-3 border-b">
+        <div id="orb" class="w-10 h-10 rounded-full bg-slate-200 grid place-items-center text-lg">🎧</div>
+        <div>
+          <div id="callTitle" class="font-semibold">No active call</div>
+          <div id="callState" class="text-xs text-slate-500">idle</div>
+        </div>
+        <div class="ml-auto flex gap-2">
+          <button id="btnVoice" onclick="startVoice()" class="bg-emerald-600 hover:bg-emerald-700 text-white rounded-md px-3 py-2 text-sm font-medium disabled:opacity-40">📞 Voice call</button>
+          <button id="btnText" onclick="startText()" class="bg-sky-600 hover:bg-sky-700 text-white rounded-md px-3 py-2 text-sm font-medium disabled:opacity-40">⌨️ Text call</button>
+          <button id="btnEnd" onclick="endCall()" class="bg-rose-600 hover:bg-rose-700 text-white rounded-md px-3 py-2 text-sm font-medium disabled:opacity-40" disabled>End</button>
+        </div>
+      </div>
+      <div id="transcript" class="flex-1 overflow-y-auto scroll-thin p-4 space-y-3 bg-slate-50"></div>
+      <div id="partial" class="px-4 py-1 text-xs text-slate-400 italic h-6"></div>
+      <form id="textForm" onsubmit="sendText(event)" class="hidden border-t p-3 flex gap-2">
+        <input id="textInput" autocomplete="off" placeholder="Type as the retailer (Hinglish, English, हिंदी, தமிழ்…)" class="flex-1 border rounded-md px-3 py-2 text-sm" />
+        <button class="bg-sky-600 text-white rounded-md px-4 text-sm">Send</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- RIGHT: order + trace -->
+  <section class="flex flex-col gap-3 min-h-0">
+    <div class="bg-white rounded-xl shadow-sm">
+      <div class="px-4 py-3 border-b flex items-center">
+        <div class="font-semibold">Live order</div>
+        <span id="orderState" class="ml-auto text-xs rounded-full px-2 py-0.5 bg-slate-100 text-slate-600">empty</span>
+      </div>
+      <div id="cart" class="p-3 text-sm min-h-[90px]"><div class="text-slate-400 text-xs">No lines yet.</div></div>
+    </div>
+    <div class="bg-white rounded-xl shadow-sm flex-1 flex flex-col min-h-0">
+      <div class="px-4 py-3 border-b flex items-center">
+        <div class="font-semibold">Decision trace</div>
+        <label class="ml-auto text-xs text-slate-500 flex items-center gap-1"><input type="checkbox" id="showTools" onchange="rerenderTrace()"> raw tool calls</label>
+      </div>
+      <div id="trace" class="flex-1 overflow-y-auto scroll-thin p-3 space-y-2 text-xs"></div>
+    </div>
+  </section>
+</main>
+
+<!-- Bottom drawer -->
+<footer class="bg-white border-t">
+  <div class="flex gap-1 px-3 pt-2 text-sm">
+    <button onclick="tab('outcomes')" id="tab-outcomes" class="px-3 py-1 rounded-t-md bg-slate-100 font-medium">Outcomes</button>
+    <button onclick="tab('scenarios')" id="tab-scenarios" class="px-3 py-1 rounded-t-md">Surprise scenarios</button>
+    <button onclick="tab('json')" id="tab-json" class="px-3 py-1 rounded-t-md">Order JSON (DMS payload)</button>
+    <button onclick="toggleDrawer()" class="ml-auto text-xs text-slate-500 px-2">▾ toggle</button>
+  </div>
+  <div id="drawer" class="h-44 overflow-y-auto scroll-thin px-4 py-2 text-sm border-t">
+    <div id="pane-outcomes"></div>
+    <div id="pane-scenarios" class="hidden grid grid-cols-3 gap-2"></div>
+    <div id="pane-json" class="hidden"><pre id="orderJson" class="text-xs bg-slate-900 text-emerald-200 rounded-md p-3">No confirmed order yet.</pre></div>
+  </div>
+</footer>
+<audio id="botAudio" autoplay></audio>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let QUEUE = [], selected = null, pc = null, textWS = null, mode = null, traceEvents = [];
+const LANG_TAG = { Hindi: "HI", English: "EN", Tamil: "TA", Telugu: "TE", Kannada: "KN", Malayalam: "ML", Marathi: "MR", Gujarati: "GU", Bengali: "BN", Odia: "OD", Assamese: "AS" };
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const inr = (v) => "₹" + Number(v || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
+
+// ---------------------------------------------------------------- queue + profile
+async function loadQueue() { QUEUE = await (await fetch("/api/queue")).json(); renderQueue(); }
+function renderQueue() {
+  const f = $("qFilter").value.toLowerCase();
+  $("queue").innerHTML = QUEUE.filter(r => !f || (r.name + r.city + r.language).toLowerCase().includes(f)).map((r, i) => `
+    <div onclick="selectRetailer('${r.retailer_id}')" class="cursor-pointer rounded-lg px-3 py-2 border ${selected === r.retailer_id ? "border-sky-500 bg-sky-50" : "border-transparent hover:bg-slate-50"} ${r.blocked ? "opacity-60" : ""}">
+      <div class="flex items-center gap-2">
+        <span class="text-[10px] text-slate-400 w-5">${r.blocked ? "–" : i + 1}</span>
+        <span class="font-medium text-sm truncate">${esc(r.name)}</span>
+        <span class="ml-auto text-[10px] rounded px-1.5 bg-slate-100">${LANG_TAG[r.language] || r.language}</span>
+      </div>
+      <div class="pl-7 text-[11px] text-slate-500 flex gap-2"><span>${esc(r.city)}</span><span>· ${r.window}</span>${r.blocked ? "" : `<span class="ml-auto text-slate-400">score ${Math.round(r.priority)}</span>`}</div>
+      <div class="pl-7 text-[11px] ${r.blocked ? "text-rose-600 font-medium" : "text-slate-600"} truncate" title="${esc(r.reason)}">${r.blocked ? "⛔ " : ""}${esc(r.reason)}</div>
+    </div>`).join("");
+}
+async function selectRetailer(id) {
+  selected = id; renderQueue();
+  const d = await (await fetch("/api/retailer/" + id)).json();
+  const r = d.retailer, p = d.preferences;
+  const due = d.replenish.map(l => `<tr class="border-t"><td class="py-1 pr-2">${esc(l.label)}</td><td class="text-center">${l.last_qty}</td><td class="text-center">${l.days_since}d</td><td class="text-center font-semibold text-emerald-700">${l.suggested_qty}</td><td class="text-center">${l.stock <= 15 ? `<span class="text-amber-600">low ${l.stock}</span>` : l.stock}</td><td class="text-slate-500 text-[11px]">${esc(l.reason)}</td></tr>`).join("");
+  const oos = d.out_of_stock_due.map(l => `<span class="inline-block bg-rose-50 text-rose-700 rounded px-2 py-0.5 mr-1">${esc(l.label)} → alt: ${esc(l.alternative_label || "none")}</span>`).join("");
+  const xs = d.cross_sell ? `<span class="bg-violet-50 text-violet-700 rounded px-2 py-0.5">${esc(d.cross_sell.label)} · trial ${d.cross_sell.trial_qty}</span> <span class="text-slate-500">${esc(d.cross_sell.reason)}</span>` : `<span class="text-slate-400">none</span>`;
+  $("profile").innerHTML = `
+    <div class="flex items-start gap-3">
+      <div>
+        <div class="text-base font-semibold text-slate-800">${esc(r.name)} <span class="text-xs font-normal text-slate-500">${r.retailer_id} · ${esc(r.city)}, ${esc(r.state)}</span></div>
+        <div class="text-xs text-slate-500 mt-0.5">${r.outlet_type} · ${r.segment} · Distributor ${r.distributor_id} · ${r.language} · orders every ~${p.purchase_frequency_days}d · typical ${inr(p.typical_order_value)} · window ${p.calling_window}</div>
+      </div>
+      ${p.do_not_call ? `<span class="ml-auto bg-rose-600 text-white text-xs rounded px-2 py-1">DO NOT CALL</span>` : d.overdue ? `<span class="ml-auto bg-amber-100 text-amber-800 text-xs rounded px-2 py-1">Overdue vs usual cycle</span>` : ""}
+    </div>
+    <table class="w-full mt-2 text-xs text-slate-700"><thead class="text-slate-400"><tr><th class="text-left font-normal">Due SKUs</th><th class="font-normal">Last</th><th class="font-normal">Since</th><th class="font-normal">Suggest</th><th class="font-normal">Stock</th><th class="text-left font-normal">Why</th></tr></thead><tbody>${due || `<tr><td class="text-slate-400 py-1">No due SKUs in stock</td></tr>`}</tbody></table>
+    <div class="mt-2 text-xs">${oos ? `<span class="text-slate-500">Out of stock (won't offer):</span> ${oos}` : ""}</div>
+    <div class="mt-1 text-xs"><span class="text-slate-500">Cross-sell:</span> ${xs} <span class="text-slate-400">· label check: ${esc(d.label_note)}</span></div>`;
+  $("btnVoice").disabled = $("btnText").disabled = !!p.do_not_call;
+}
+
+// ---------------------------------------------------------------- events
+function connectEvents() {
+  const ws = new WebSocket(`ws://${location.host}/ws/events`);
+  ws.onmessage = (m) => handleEvent(JSON.parse(m.data));
+  ws.onclose = () => setTimeout(connectEvents, 1000);
+}
+function bubble(role, text, lang, extra = "") {
+  const me = role === "agent";
+  const el = document.createElement("div");
+  el.className = `flex ${me ? "" : "justify-end"}`;
+  el.innerHTML = `<div class="max-w-[78%] ${me ? "bg-white border" : "bg-sky-600 text-white"} rounded-2xl px-4 py-2 shadow-sm">
+     <div class="text-[10px] ${me ? "text-slate-400" : "text-sky-100"} mb-0.5">${me ? "AI agent" : "Retailer"} · ${LANG_TAG[lang] || lang || ""} ${extra}</div>
+     <div class="text-[15px] leading-snug">${esc(text)}</div></div>`;
+  $("transcript").appendChild(el); $("transcript").scrollTop = 1e9;
+}
+function sysNote(text, cls = "text-slate-500") {
+  const el = document.createElement("div");
+  el.className = `text-center text-[11px] ${cls}`; el.innerHTML = text;
+  $("transcript").appendChild(el); $("transcript").scrollTop = 1e9;
+}
+function handleEvent(ev) {
+  switch (ev.type) {
+    case "call_start": $("transcript").innerHTML = ""; $("trace").innerHTML = ""; traceEvents = []; renderCart(null); $("orderJson").textContent = "No confirmed order yet.";
+      $("callTitle").textContent = `${ev.retailer} · ${ev.call_id}`; setState("connecting…"); break;
+    case "call_connected": setState(ev.mode === "voice" ? "live · voice" : "live · text"); break;
+    case "transcript": bubble(ev.role, ev.text, ev.lang, ev.switched ? `<span class="font-semibold">↔ switched</span>` : ""); if (ev.backend) $("llmBadge").textContent = "LLM: " + ev.backend.split(":").pop(); $("partial").textContent = ""; break;
+    case "stt_partial": $("partial").textContent = "hearing: " + ev.text; break;
+    case "user_speaking": $("orb").className = `w-10 h-10 rounded-full grid place-items-center text-lg ${ev.state ? "bg-sky-100 listening" : "bg-slate-200"}`; break;
+    case "language_switch": sysNote(`🌐 Language switched to <b>${ev.to}</b> (${esc(ev.history?.why || "")})`, "text-violet-600"); addTrace(ev); break;
+    case "cart": renderCart(ev.cart, ev.sku_id); addTrace(ev); break;
+    case "readback": $("orderState").textContent = "read back · awaiting yes"; $("orderState").className = "ml-auto text-xs rounded-full px-2 py-0.5 bg-amber-100 text-amber-800"; addTrace(ev); break;
+    case "order": $("orderState").textContent = "CONFIRMED ✓ pushed to DMS"; $("orderState").className = "ml-auto text-xs rounded-full px-2 py-0.5 bg-emerald-100 text-emerald-800 font-semibold";
+      $("orderJson").textContent = JSON.stringify(ev.order, null, 2); addTrace(ev); loadOutcomes(); break;
+    case "metrics": $("latBadge").textContent = `Agent turn: ${ev.total_s.toFixed(2)}s`; addTrace(ev); break;
+    case "voice_latency": $("latBadge").textContent = `Voice-to-voice: ${ev.seconds.toFixed(2)}s`; break;
+    case "call_end": sysNote(`Call ended · <b>${ev.disposition}</b>`, "text-slate-600"); setState("ended · " + ev.disposition); finishCall(); loadOutcomes(); loadQueue(); addTrace(ev); break;
+    case "call_closed": finishCall(); loadOutcomes(); break;
+    case "error": sysNote("⚠ " + esc(ev.message), "text-rose-600"); addTrace(ev); break;
+    case "barge_in": addTrace(ev); break;
+    case "decision": case "task": case "dnc": case "identity": case "tool": case "tool_find_product": addTrace(ev); break;
+  }
+}
+function setState(s) { $("callState").textContent = s; }
+
+// ---------------------------------------------------------------- cart
+function renderCart(cart, changed) {
+  if (!cart || !cart.lines.length) { $("cart").innerHTML = `<div class="text-slate-400 text-xs">No lines yet.</div>`; if (!cart) { $("orderState").textContent = "empty"; $("orderState").className = "ml-auto text-xs rounded-full px-2 py-0.5 bg-slate-100 text-slate-600"; } return; }
+  $("orderState").textContent = `draft · v${cart.cart_version}`; $("orderState").className = "ml-auto text-xs rounded-full px-2 py-0.5 bg-sky-100 text-sky-800";
+  const srcBadge = { requested: "", suggested: `<span class="text-[10px] bg-emerald-50 text-emerald-700 rounded px-1">suggested</span>`, cross_sell: `<span class="text-[10px] bg-violet-50 text-violet-700 rounded px-1">cross-sell</span>` };
+  $("cart").innerHTML = `<table class="w-full"><thead class="text-[11px] text-slate-400"><tr><th class="text-left font-normal">Product</th><th class="font-normal">Qty</th><th class="font-normal text-right">Rate</th><th class="font-normal text-right">Value</th></tr></thead><tbody>` +
+    cart.lines.map(l => `<tr class="border-t ${l.sku_id === changed ? "pop" : ""}"><td class="py-1.5">${esc(l.product)} ${srcBadge[l.source] || ""}<div class="text-[10px] text-slate-400">${l.sku_id}</div></td><td class="text-center font-semibold">${l.qty}</td><td class="text-right text-slate-500">${inr(l.unit_price)}</td><td class="text-right">${inr(l.value)}</td></tr>`).join("") +
+    `</tbody><tfoot><tr class="border-t-2"><td class="pt-2 font-semibold" colspan="3">Total (distributor price)</td><td class="pt-2 text-right font-bold">${inr(cart.total_value)}</td></tr></tfoot></table>`;
+}
+
+// ---------------------------------------------------------------- trace
+const DECISION_STYLE = {
+  blocked_out_of_stock: ["⛔", "bg-rose-50 border-rose-200", "Out of stock: not added"],
+  blocked_exceeds_stock: ["⚖️", "bg-amber-50 border-amber-200", "Above available stock: not changed"],
+  clarify_quantity: ["❓", "bg-amber-50 border-amber-200", "Unit not convertible: asked retailer"],
+  confirm_unusual_qty: ["🔎", "bg-amber-50 border-amber-200", "Unusual quantity: re-confirm"],
+  confirm_blocked: ["🛑", "bg-rose-50 border-rose-200", "Confirmation blocked"],
+};
+function addTrace(ev) { traceEvents.push(ev); drawTrace(ev); }
+function rerenderTrace() { $("trace").innerHTML = ""; traceEvents.forEach(drawTrace); }
+function drawTrace(ev) {
+  const raw = $("showTools").checked;
+  let html = null;
+  if (ev.type === "cart") html = card(ev.action === "remove" ? "➖" : "🛒", "bg-sky-50 border-sky-200", ev.action === "remove" ? `Removed ${esc(ev.product)}` : `${esc(ev.product)} → ${ev.qty}${ev.previous_qty ? ` (was ${ev.previous_qty})` : ""}`, ev.reason);
+  else if (ev.type === "decision") { const [ic, cl, t] = DECISION_STYLE[ev.decision] || ["•", "bg-slate-50 border-slate-200", ev.decision]; html = card(ic, cl, `${t}${ev.product ? " · " + esc(ev.product) : ""}`, ev.reason + (ev.alternative ? ` · alternative: ${ev.alternative.product} (${ev.alternative.available_units} avail.)` : "")); }
+  else if (ev.type === "readback") html = card("📋", "bg-amber-50 border-amber-200", "Full read-back done", `cart v${ev.cart.cart_version} · ${inr(ev.cart.total_value)} · confirmation now allowed only for this version`);
+  else if (ev.type === "order") html = card("✅", "bg-emerald-50 border-emerald-300", `Order ${ev.order.order_id} confirmed`, `${inr(ev.order.order_value_inr)} · retailer said: “${esc(ev.order.confirmation.retailer_utterance)}” · pushed to distributor DMS (idempotency ${ev.order.idempotency_key})`);
+  else if (ev.type === "task") html = card({ callback: "⏰", complaint: "📣", escalation: "🙋", market_insight: "💡" }[ev.task.type] || "📌", "bg-violet-50 border-violet-200", `${ev.task.type.replace("_", " ")} ${ev.task.subtype && ev.task.subtype !== ev.task.type ? "(" + ev.task.subtype.replace("_", " ") + ")" : ""} · ${ev.task.task_id}`, ev.task.details || ev.task.note || (ev.task.due_at ? "due " + ev.task.due_at : ""));
+  else if (ev.type === "dnc") html = card("🚫", "bg-rose-50 border-rose-200", "Do-not-call recorded", ev.reason);
+  else if (ev.type === "identity") html = card(ev.verified ? "🪪" : "🙅", ev.verified ? "bg-emerald-50 border-emerald-200" : "bg-rose-50 border-rose-200", ev.verified ? "Identity verified: private brief unlocked" : "Wrong party: nothing disclosed", ev.speaker || "");
+  else if (ev.type === "language_switch") html = card("🌐", "bg-violet-50 border-violet-200", `Language → ${ev.to}`, ev.history ? `${ev.history.why}: “${esc(ev.history.text)}”` : "");
+  else if (ev.type === "metrics") html = raw ? card("⏱", "bg-slate-50 border-slate-200", `Turn ${ev.turn}: ${ev.total_s}s`, (ev.llm_calls || []).join(" → ")) : null;
+  else if (ev.type === "tool" && raw) html = card("🔧", "bg-slate-50 border-slate-200", ev.name, `args ${esc(JSON.stringify(ev.args))} → ${esc(JSON.stringify(ev.result).slice(0, 220))}`);
+  else if (ev.type === "tool_find_product") html = card("🔍", "bg-slate-50 border-slate-200", `Product lookup: “${esc(ev.query)}”`, `${ev.result}${ev.skus?.length ? " → " + ev.skus.join(", ") : ""}`);
+  else if (ev.type === "call_end") html = card("📴", "bg-slate-100 border-slate-300", `Disposition: ${ev.disposition}`, ev.summary || "");
+  else if (ev.type === "barge_in") html = raw ? card("✋", "bg-slate-50 border-slate-200", "Barge-in: agent stopped speaking", "") : null;
+  else if (ev.type === "error") html = card("⚠️", "bg-rose-50 border-rose-200", "Error", esc(ev.message));
+  if (!html) return;
+  const d = document.createElement("div"); d.innerHTML = html; $("trace").appendChild(d.firstElementChild); $("trace").scrollTop = 1e9;
+}
+const card = (ic, cls, title, sub) => `<div class="border rounded-lg px-3 py-2 ${cls}"><div class="font-medium text-slate-700">${ic} ${title}</div>${sub ? `<div class="text-slate-500 mt-0.5">${esc(sub)}</div>` : ""}</div>`;
+
+// ---------------------------------------------------------------- calls
+function beginCall(m) { mode = m; $("btnVoice").disabled = $("btnText").disabled = true; $("btnEnd").disabled = false; }
+function finishCall() {
+  mode = null; $("btnEnd").disabled = true; $("btnVoice").disabled = $("btnText").disabled = !selected;
+  $("textForm").classList.add("hidden"); $("orb").className = "w-10 h-10 rounded-full bg-slate-200 grid place-items-center text-lg";
+  if (pc) { pc.getSenders().forEach(s => s.track && s.track.stop()); pc.close(); pc = null; }
+  if (textWS) { try { textWS.close(); } catch (e) {} textWS = null; }
+}
+async function startVoice() {
+  if (!selected) return; beginCall("voice");
+  try {
+    pc = new RTCPeerConnection();
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    pc.addTransceiver(stream.getAudioTracks()[0], { direction: "sendrecv" });
+    pc.addTransceiver("video", { direction: "recvonly" });
+    pc.ontrack = (e) => { if (e.track.kind === "audio") { $("botAudio").srcObject = new MediaStream([e.track]); } };
+    await pc.setLocalDescription(await pc.createOffer());
+    await new Promise((res) => { if (pc.iceGatheringState === "complete") return res(); pc.addEventListener("icegatheringstatechange", () => pc.iceGatheringState === "complete" && res()); setTimeout(res, 2500); });
+    const r = await fetch("/api/offer", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sdp: pc.localDescription.sdp, type: "offer", request_data: { retailer_id: selected } }) });
+    if (!r.ok) { sysNote("⛔ " + ((await r.json()).error || "call failed"), "text-rose-600"); finishCall(); return; }
+    await pc.setRemoteDescription(await r.json());
+    watchBotAudio();
+  } catch (e) { sysNote("⚠ " + esc(e.message), "text-rose-600"); finishCall(); }
+}
+function watchBotAudio() {   // pulse the orb while the agent's audio is playing
+  const ctx = new AudioContext(); const el = $("botAudio");
+  const tryHook = () => { if (!el.srcObject) return setTimeout(tryHook, 300); const src = ctx.createMediaStreamSource(el.srcObject); const an = ctx.createAnalyser(); src.connect(an); const buf = new Uint8Array(an.fftSize);
+    const loop = () => { if (!mode) return; an.getByteTimeDomainData(buf); let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128)); if (peak > 8) $("orb").className = "w-10 h-10 rounded-full grid place-items-center text-lg bg-emerald-100 speaking"; else if (!$("orb").className.includes("listening")) $("orb").className = "w-10 h-10 rounded-full bg-slate-200 grid place-items-center text-lg"; requestAnimationFrame(loop); }; loop(); };
+  tryHook();
+}
+function startText() {
+  if (!selected) return; beginCall("text");
+  textWS = new WebSocket(`ws://${location.host}/ws/text/${selected}`);
+  textWS.onmessage = (m) => { const d = JSON.parse(m.data); if (d.type === "blocked") { sysNote("⛔ " + d.message, "text-rose-600"); finishCall(); } };
+  textWS.onclose = () => { if (mode === "text") finishCall(); };
+  $("textForm").classList.remove("hidden"); setTimeout(() => $("textInput").focus(), 100);
+}
+function sendText(e) { e.preventDefault(); const t = $("textInput").value.trim(); if (!t || !textWS) return; textWS.send(JSON.stringify({ text: t })); $("textInput").value = ""; }
+function endCall() { finishCall(); setState("ended by operator"); }
+
+// ---------------------------------------------------------------- drawer
+function tab(name) { ["outcomes", "scenarios", "json"].forEach(n => { $("pane-" + n).classList.toggle("hidden", n !== name); $("tab-" + n).classList.toggle("bg-slate-100", n === name); $("tab-" + n).classList.toggle("font-medium", n === name); }); }
+function toggleDrawer() { $("drawer").classList.toggle("hidden"); }
+async function loadOutcomes() {
+  const d = await (await fetch("/api/outcomes")).json();
+  const orders = d.orders.map(o => `<tr class="border-t"><td class="py-1">${o.order_id}</td><td>${esc(o.retailer_name)}</td><td>${o.lines.map(l => `${esc(l.product)} ×${l.qty_units}`).join(", ")}</td><td class="text-right font-medium">${inr(o.order_value_inr)}</td><td class="text-emerald-700 text-xs">${o.status}</td></tr>`).join("");
+  const tasks = d.tasks.map(t => `<tr class="border-t"><td class="py-1">${t.task_id}</td><td>${esc(t.retailer_name)}</td><td>${t.type}${t.subtype && t.subtype !== t.type ? " / " + t.subtype : ""}</td><td class="text-slate-600">${esc(t.details || t.note || "")}${t.due_at ? " · due " + t.due_at.slice(0, 16).replace("T", " ") : ""}</td></tr>`).join("");
+  const dnc = d.dnc.map(x => `<span class="bg-rose-50 text-rose-700 rounded px-2 py-0.5 mr-1">${x.retailer_id}: ${esc(x.reason || "")}</span>`).join("");
+  $("pane-outcomes").innerHTML = `<div class="grid grid-cols-2 gap-6"><div><div class="font-medium mb-1">Orders (${d.orders.length})</div><table class="w-full text-xs">${orders || '<tr><td class="text-slate-400">none yet</td></tr>'}</table></div>
+    <div><div class="font-medium mb-1">Tasks for sales team (${d.tasks.length})</div><table class="w-full text-xs">${tasks || '<tr><td class="text-slate-400">none yet</td></tr>'}</table>${dnc ? `<div class="mt-2 text-xs">DNC updates: ${dnc}</div>` : ""}</div></div>`;
+}
+const SURPRISES = [
+  ["Hindi → English", "Start in Hindi, then: “Actually can we talk in English? My son handles orders.”"],
+  ["Out-of-stock request", "Ask for a SKU the queue card shows as out of stock at this distributor."],
+  ["Complaint on last order", "“Pichhli baar 12 ki jagah 6 piece aaye the, bahut problem hui.”"],
+  ["Change quantity midway", "Order 10, then before confirming: “10 nahi, 15 kar do.”"],
+  ["10 boxes, not pieces", "“Parachute 500 ml ke 10 box bhej do.”"],
+  ["Refuse, accept callback", "“Abhi order nahi karna, kal 11 baje call karo.”"],
+];
+$("pane-scenarios").innerHTML = SURPRISES.map(([t, s]) => `<div class="border rounded-lg p-2"><div class="font-medium text-slate-700">${t}</div><div class="text-xs text-slate-500 mt-0.5">${esc(s)}</div></div>`).join("");
+async function resetDemo() { await fetch("/api/reset", { method: "POST" }); await loadQueue(); await loadOutcomes(); sysNote("Demo data reset."); }
+
+loadQueue(); loadOutcomes(); connectEvents();
+</script>
+</body>
+</html>
