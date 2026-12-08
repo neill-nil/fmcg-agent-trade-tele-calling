@@ -42,4 +42,6 @@ CALLING_HOURS = (time(9, 0), time(20, 0))
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+# Groq Developer (pay-as-you-go) tier: 250K TPM for gpt-oss-120b (free tier was 8K).
+GROQ_TPM = int(os.getenv("GROQ_TPM", "250000"))
 SARVAM_API_KEY = os.getenv("SARVAM_API_KEY", "")

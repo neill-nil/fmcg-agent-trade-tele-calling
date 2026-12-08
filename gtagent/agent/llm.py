@@ -50,11 +50,11 @@ def _estimate_tokens(system: str, messages: list[dict], tools: list[dict]) -> in
 
 # ---------------------------------------------------------------------------------------------- Groq
 class GroqBackend:
-    def __init__(self, model: str, tpm_limit: int = 8000, extra: dict | None = None):
+    def __init__(self, model: str, tpm_limit: int | None = None, extra: dict | None = None):
         from groq import AsyncGroq
         self.model = model
         self.name = f"groq:{model}"
-        self.tpm_limit = tpm_limit
+        self.tpm_limit = tpm_limit or config.GROQ_TPM
         self.extra = extra or {}
         self.client = AsyncGroq(api_key=config.GROQ_API_KEY, max_retries=0, timeout=20)
 
