@@ -208,6 +208,7 @@ def test_cart_lines_must_trace_to_retailer(repo, engine):
     assert s.set_order_line("P013", 5, "piece")["status"] == "not_requested"           # Livon never mentioned
     assert s.set_order_line("P013", 5, "piece", source="suggested")["status"] == "not_requested"
     assert s.set_order_line("P001", 4, "piece")["status"] == "ok"
+    s.last_agent_text = "Parachute 200 ml ke 2 piece bhi bhej doon?"
     s.hear("haan bhej do")                                                              # agreed to a suggestion
     assert s.set_order_line("P002", 2, "piece", source="suggested")["status"] == "ok"
 
@@ -253,3 +254,44 @@ def test_cross_sell_offered_once_before_readback(repo, engine):
     assert s.read_back_order()["status"] == "offer_cross_sell_first"
     s.hear("nahi, bas itna hi")
     assert s.read_back_order()["status"] == "ok"
+
+
+def test_quantity_must_be_what_retailer_said(repo, engine):
+    """Voice check 8 Dec: retailer said 4, LLM set our suggested 7."""
+    s = CallSession(repo, engine, "R027")
+    s.hear("haan ji"); s.verify_identity(True); s.cross_sell_offered = True
+    s.hear("Saffola Gold 5 L वाले 4 भेज दो, और Nihar 500 mL के 10 piece.")
+    assert s.set_order_line("P007", 4, "piece")["status"] == "ok"
+    assert s.set_order_line("P007", 7, "piece")["status"] == "quantity_not_said"
+    s.hear("haan, 7 kar do")
+    assert s.set_order_line("P007", 7, "piece")["status"] == "ok"
+
+
+def test_quantity_said_variants(repo, engine):
+    s = CallSession(repo, engine, "R044")
+    s.hear("haan ji"); s.verify_identity(True); s.cross_sell_offered = True
+    s.hear("Parachute 500 ml ke 2 box chahiye")
+    s.hear("ek box mein 24 piece")                                    # 2 x 24 = 48 across turns
+    assert s.set_order_line("P001", 48, "piece")["status"] in ("ok", "confirm_unusual_quantity")   # qty check passed
+    s.hear("Parachute 200 ml ke paanch bhej do")                      # number word
+    assert s.set_order_line("P002", 5, "piece")["status"] == "ok"
+    s.hear("நாலு Parachute 200 ml")                                    # no recognisable number -> fail-open
+    assert s.set_order_line("P002", 4, "piece")["status"] == "ok"
+
+
+def test_box_count_never_becomes_pieces(repo, engine):
+    s = CallSession(repo, engine, "R044")
+    s.hear("haan ji"); s.verify_identity(True); s.cross_sell_offered = True
+    s.hear("Parachute coconut oil 500 ml, 2 box chahiye.")
+    assert s.set_order_line("P001", 2, "piece")["status"] == "needs_clarification"
+    s.hear("1 box mein 24 piece, toh 48")
+    assert s.set_order_line("P001", 48, "piece")["status"] in ("ok", "confirm_unusual_quantity")
+
+
+def test_yes_to_our_offer_allows_our_number(repo, engine):
+    s = CallSession(repo, engine, "R044")
+    s.hear("haan ji"); s.verify_identity(True); s.cross_sell_offered = True
+    s.hear("Parachute 200 ml ke 50 bhej do")
+    s.last_agent_text = "सिर्फ 11 piece उपलब्ध हैं, 11 ले लें?"
+    s.hear("theek hai, le lo")
+    assert s.set_order_line("P002", 11, "piece")["status"] in ("ok", "confirm_unusual_quantity")

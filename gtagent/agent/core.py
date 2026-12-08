@@ -101,6 +101,8 @@ class Agent:
 
     # ------------------------------------------------------------------ helpers
     def _log(self, role: str, text: str, **extra) -> None:
+        if role == "agent":
+            self.s.last_agent_text = text   # lets code check a "haan" against the number we actually proposed
         self.s.emit("transcript", role=role, text=text, lang=self.lang.current, **extra)
 
     def opening(self) -> str:
@@ -188,6 +190,21 @@ class Agent:
                                       "_native_gemini": native})
             if (ended and spoke_any) or floor:
                 break
+        if not spoke_any and not self.s.ended:
+            # used every round on tools without speaking: one last call with tools disabled, so the retailer
+            # hears an answer instead of "please repeat" after we actually understood them
+            try:
+                res = await self.llm.complete(system + " Now reply to the retailer in 1-2 sentences.",
+                                              self.messages, TOOLS, force_text=True)
+                text = cut_after_question(clean_speech(res.text))
+                if text and not is_glitch(text) and not wrong_language(text, lang):
+                    backends.append(f"{res.backend}:{res.latency_s:.2f}s/{res.tokens}t(forced-text)")
+                    self.messages.append({"role": "assistant", "content": text})
+                    self._log("agent", text, backend=res.backend)
+                    spoke_any = True
+                    yield text
+            except RuntimeError:
+                pass
         if not spoke_any:
             line = FALLBACK_LINE.get(lang, FALLBACK_LINE["English"])
             self._log("agent", line, fallback=True)

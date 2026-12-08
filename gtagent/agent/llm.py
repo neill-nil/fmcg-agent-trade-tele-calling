@@ -58,14 +58,15 @@ class GroqBackend:
         self.extra = extra or {}
         self.client = AsyncGroq(api_key=config.GROQ_API_KEY, max_retries=0, timeout=20)
 
-    async def complete(self, system: str, messages: list[dict], tools: list[dict]) -> LLMResult:
+    async def complete(self, system: str, messages: list[dict], tools: list[dict], force_text: bool = False) -> LLMResult:
         import groq
         msgs = [{"role": "system", "content": system}] + [
             {k: v for k, v in m.items() if not k.startswith("_")} for m in messages
         ]
         t0 = time.perf_counter()
         try:
-            tool_kw = {"tools": tools, "tool_choice": "auto"} if tools else {}   # Groq rejects tool_choice=null
+            tool_kw = ({"tools": tools, "tool_choice": "none" if force_text else "auto"} if tools
+                       else {})   # Groq rejects tool_choice=null
             r = await self.client.chat.completions.create(
                 model=self.model, messages=msgs, temperature=0.4, max_tokens=600, **tool_kw, **self.extra,
             )
@@ -155,7 +156,7 @@ class GeminiBackend:
         flush()
         return contents
 
-    async def complete(self, system: str, messages: list[dict], tools: list[dict]) -> LLMResult:
+    async def complete(self, system: str, messages: list[dict], tools: list[dict], force_text: bool = False) -> LLMResult:
         from google.genai import errors
         t = self.types
         cfg = t.GenerateContentConfig(
@@ -220,7 +221,7 @@ class Router:
         self.state = {b.name: _State() for b in backends}
         self.log: list[dict] = []
 
-    async def complete(self, system: str, messages: list[dict], tools: list[dict]) -> LLMResult:
+    async def complete(self, system: str, messages: list[dict], tools: list[dict], force_text: bool = False) -> LLMResult:
         est = _estimate_tokens(system, messages, tools)
         errors = []
         deadline = time.time() + self.max_wait_s
@@ -232,7 +233,7 @@ class Router:
                 if st.used_last_minute() + est > b.tpm_limit:
                     continue
                 try:
-                    res = await self._hedged(b, system, messages, tools, st, est)
+                    res = await self._hedged(b, system, messages, tools, st, est, force_text)
                     st.usage.append((time.time(), res.tokens or est))
                     self.log.append({"backend": b.name, "latency_s": round(res.latency_s, 3), "tokens": res.tokens})
                     return res
@@ -244,19 +245,19 @@ class Router:
             await asyncio.sleep(1.0)  # everything busy: wait for a rolling-minute window to free up
 
 
-    async def _hedged(self, b, system, messages, tools, st, est) -> LLMResult:
+    async def _hedged(self, b, system, messages, tools, st, est, force_text=False) -> LLMResult:
         """Tail-latency hedge: if the main model hasn't answered by ~its p75, fire the same request at a fast
         model and take whichever finishes first. Measured 8 Dec: gpt-oss-120b 0.3-4.4 s (spiky), gpt-oss-20b
         0.2-0.5 s (steady). Costs a few cents per thousand calls; removes the 4-10 s silences that kill a call."""
         if not self.hedge_after_s:
-            return await b.complete(system, messages, tools)
+            return await b.complete(system, messages, tools, force_text)
         t0 = time.perf_counter()
-        first = asyncio.create_task(b.complete(system, messages, tools))
+        first = asyncio.create_task(b.complete(system, messages, tools, force_text))
         done, _ = await asyncio.wait({first}, timeout=self.hedge_after_s)
         if done:
             return first.result()
         st.usage.append((time.time(), est))
-        tasks = {first, asyncio.create_task((self.hedge_with or b).complete(system, messages, tools))}
+        tasks = {first, asyncio.create_task((self.hedge_with or b).complete(system, messages, tools, force_text))}
         err = None
         while tasks:
             done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
