@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import AsyncIterator
 
 from gtagent import config
-from gtagent.agent.langdetect import LanguageState
+from gtagent.agent.langdetect import SCRIPTS, LanguageState
 from gtagent.agent.llm import Router
 from gtagent.agent.prompt import TOOLS, greeting, system_prompt
 from gtagent.domain.session import CallSession
@@ -27,15 +27,64 @@ TECH_FAIL_LINE = {
 }
 
 
-_TAG_RX = re.compile(r"\[(reply_in|awaiting|tool|called|lang)[^\]]*\]", re.I)
+# Agent speech never legitimately contains brackets: strip [tags], unclosed "[END" at the end, <END>.
+_TAG_RX = re.compile(r"\[[^\]\n]{0,40}(\]|$)|<[A-Za-z_/ ]{1,20}>")
+_INTERNAL_ID_RX = re.compile(r"\b[PDR]\d{3}\b|\bORD-[\w-]+")   # SKU / distributor / retailer codes are not for retailers' ears
+# Statuses after which a question can stand on its own (nothing failed that the agent must explain).
+_BENIGN = {"ok", "recorded", "scheduled", "verified"}
+_NARRATE_TOOLS = {"read_back_order", "confirm_order"}
+_TOOL_WORDS = {t["function"]["name"].replace("_", "") for t in TOOLS}
+# Business-critical intent the LLM sometimes misses inside a busy first turn -> code flags it explicitly.
+_HUMAN_RX = re.compile(r"\b(real|asli)\s+(sales\s*)?(rep|person|insaan|aadmi|banda)|\bhuman\b|insaan se|aadmi se baat|"
+                       r"manager se|computer (nahi|se nahi)|\brobot\b|machine se|इंसान|आदमी से|असली", re.I)
 
 
 def clean_speech(text: str) -> str:
-    """Strip control tags / markdown the model sometimes echoes; this text goes to TTS."""
+    """Strip control tags / markdown / internal codes the model sometimes emits; this text goes to TTS."""
     text = _TAG_RX.sub("", text)
+    text = _INTERNAL_ID_RX.sub("", text)
+    text = re.sub(r"(\d)\.00?\b", r"\1", text)   # "₹2112.0" -> "₹2112" (TTS would say "point zero")
     text = re.sub(r"\([^)]*\)", "", text)
     text = re.sub(r"[*_#`]+", "", text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+_SCRIPT_LABEL = {"Marathi": "Hindi", "Assamese": "Bengali"}   # languages sharing a script range
+
+
+def wrong_language(text: str, lang: str) -> bool:
+    """Cheap script check on the agent's reply. LLMs drift back to the call's opening language even when
+    told to switch, which is the #1 live-demo scenario, so code verifies it."""
+    counts: dict[str, int] = {}
+    for ch in text:
+        o = ord(ch)
+        for lo, hi, label in SCRIPTS:
+            if lo <= o <= hi:
+                counts[label] = counts.get(label, 0) + 1
+                break
+    indic = sum(counts.values())
+    if lang == "English":
+        return indic >= 3
+    script = _SCRIPT_LABEL.get(lang, lang)
+    latin_words = len(re.findall(r"[A-Za-z]{2,}", text))
+    return counts.get(script, 0) == 0 and (indic > 0 or latin_words >= 6)
+
+
+def is_glitch(text: str) -> bool:
+    """Leaked tool names ("confirmorder") or truncated fragments ("Par Parac") must never reach TTS."""
+    t = text.strip()
+    if not t:
+        return False
+    if re.sub(r"[^a-z]", "", t.lower()) in _TOOL_WORDS:
+        return True
+    return len(t) < 20 and len(t.split()) <= 3 and not re.search(r"[.?!।]$", t)
+
+
+def cut_after_question(text: str) -> str:
+    """One question per turn: anything after the first '?' is a second question or, worse, the model
+    inventing the retailer's answer ("...bhej doon? Ji, bataiye? Nahin, bas yahi do.")."""
+    i = text.find("?")
+    return text[:i + 1] if 0 <= i < len(text.rstrip()) - 1 else text
 
 
 class Agent:
@@ -45,6 +94,7 @@ class Agent:
         self.max_rounds = max_rounds
         self.now_hhmm = now_hhmm or datetime.now(config.IST).strftime("%H:%M")
         self.lang = LanguageState(preferred=session.retailer.language)
+        session.clock_hhmm = self.now_hhmm
         self.system = system_prompt(session, self.now_hhmm)
         self.messages: list[dict] = []
         self.turn_metrics: list[dict] = []
@@ -72,11 +122,17 @@ class Agent:
     async def respond(self, user_text: str, stt_lang: str | None = None,
                       stt_prob: float | None = None) -> AsyncIterator[str]:
         t0 = time.perf_counter()
+        auto = self.s.hear(user_text)
         lang, switched = self.lang.update(user_text, stt_lang, stt_prob)
         self._log("retailer", user_text, switched=switched)
         if switched:
             self.s.emit("language_switch", to=lang, history=self.lang.history[-1])
         tag = f"[reply_in={lang}]"
+        if auto and auto.get("status") == "placed":
+            tag += (f" (system: retailer confirmed the read-back; order {auto['order_id']} is PLACED. "
+                    "Thank them in one line and call end_call.)")
+        if _HUMAN_RX.search(user_text):
+            tag += " (retailer wants a human: call record_issue(escalation, wants_human_callback=true) now)"
         if switched:
             tag += " (retailer switched language: continue the same conversation in this language)"
         self.messages.append({"role": "user", "content": f"{tag} {user_text}"})
@@ -84,9 +140,18 @@ class Agent:
         spoke_any = False
         first_audio_s = None
         backends = []
+        system = f"{self.system}\n\nREPLY LANGUAGE THIS TURN: {lang} only."   # suffix keeps the cached prefix
         for _ in range(self.max_rounds):
             try:
-                res = await self.llm.complete(self.system, self.messages, TOOLS)
+                res = await self.llm.complete(system, self.messages, TOOLS)
+                draft = clean_speech(res.text)
+                if draft and (wrong_language(draft, lang) or is_glitch(draft)):
+                    self.s.emit("speech_guard", expected=lang, draft=draft[:80])
+                    backends.append(f"{res.backend}:{res.latency_s:.2f}s/{res.tokens}t(rejected)")
+                    res = await self.llm.complete(system + f" Your last draft was garbled or in the wrong language: "
+                                                  f"reply in {lang}, complete sentences.", self.messages, TOOLS)
+                    if is_glitch(clean_speech(res.text)):
+                        res.text = ""
             except RuntimeError as e:
                 self.s.emit("error", message=str(e))
                 line = TECH_FAIL_LINE.get(lang, TECH_FAIL_LINE["English"])
@@ -94,8 +159,10 @@ class Agent:
                 yield line
                 return
             backends.append(f"{res.backend}:{res.latency_s:.2f}s/{res.tokens}t")
+            res.text = cut_after_question(clean_speech(res.text))
+            if res.raw_assistant is not None:   # history must hold what was actually said
+                res.raw_assistant["content"] = res.text
             self.messages.append(res.raw_assistant)
-            res.text = clean_speech(res.text)
             if res.text:
                 if first_audio_s is None:
                     first_audio_s = time.perf_counter() - t0
@@ -106,8 +173,12 @@ class Agent:
                 break
             native = res.backend.startswith("gemini")
             ended = False
+            floor = res.text.endswith("?")   # asked a question -> retailer's turn, unless a tool needs explaining
             for tc in res.tool_calls:
                 result = self.s.call_tool(tc.name, tc.args)
+                st = result.get("status")
+                if st not in ("awaiting_reply", "not_requested") and (tc.name in _NARRATE_TOOLS or st not in _BENIGN):
+                    floor = False   # awaiting_reply = it confirmed in the same breath; the question stands
                 if tc.name == "verify_identity":
                     result = self._attach_brief(result)
                 if tc.name == "end_call":
@@ -115,7 +186,7 @@ class Agent:
                 self.messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name,
                                       "content": json.dumps(result, ensure_ascii=False),
                                       "_native_gemini": native})
-            if ended and spoke_any:
+            if (ended and spoke_any) or floor:
                 break
         if not spoke_any:
             line = FALLBACK_LINE.get(lang, FALLBACK_LINE["English"])

@@ -65,9 +65,9 @@ class GroqBackend:
         ]
         t0 = time.perf_counter()
         try:
+            tool_kw = {"tools": tools, "tool_choice": "auto"} if tools else {}   # Groq rejects tool_choice=null
             r = await self.client.chat.completions.create(
-                model=self.model, messages=msgs, tools=tools or None, tool_choice="auto" if tools else None,
-                temperature=0.4, max_tokens=600, **self.extra,
+                model=self.model, messages=msgs, temperature=0.4, max_tokens=600, **tool_kw, **self.extra,
             )
         except groq.RateLimitError as e:
             raise BackendError(f"{self.name} rate limited: {str(e)[:120]}", cooldown_s=30)
@@ -211,9 +211,12 @@ class _State:
 class Router:
     """Try backends in priority order; skip ones that are cooling down or would exceed their TPM."""
 
-    def __init__(self, backends: list, max_wait_s: float = 3.0):
+    def __init__(self, backends: list, max_wait_s: float = 3.0, hedge_after_s: float | None = None,
+                 hedge_with=None):
         self.backends = backends
         self.max_wait_s = max_wait_s
+        self.hedge_after_s = hedge_after_s
+        self.hedge_with = hedge_with   # backend for the hedge request (default: same backend again)
         self.state = {b.name: _State() for b in backends}
         self.log: list[dict] = []
 
@@ -229,7 +232,7 @@ class Router:
                 if st.used_last_minute() + est > b.tpm_limit:
                     continue
                 try:
-                    res = await b.complete(system, messages, tools)
+                    res = await self._hedged(b, system, messages, tools, st, est)
                     st.usage.append((time.time(), res.tokens or est))
                     self.log.append({"backend": b.name, "latency_s": round(res.latency_s, 3), "tokens": res.tokens})
                     return res
@@ -239,6 +242,34 @@ class Router:
             if time.time() >= deadline:
                 raise RuntimeError("All LLM backends unavailable: " + " | ".join(errors[-4:] or ["quota saturated"]))
             await asyncio.sleep(1.0)  # everything busy: wait for a rolling-minute window to free up
+
+
+    async def _hedged(self, b, system, messages, tools, st, est) -> LLMResult:
+        """Tail-latency hedge: if the main model hasn't answered by ~its p75, fire the same request at a fast
+        model and take whichever finishes first. Measured 8 Dec: gpt-oss-120b 0.3-4.4 s (spiky), gpt-oss-20b
+        0.2-0.5 s (steady). Costs a few cents per thousand calls; removes the 4-10 s silences that kill a call."""
+        if not self.hedge_after_s:
+            return await b.complete(system, messages, tools)
+        t0 = time.perf_counter()
+        first = asyncio.create_task(b.complete(system, messages, tools))
+        done, _ = await asyncio.wait({first}, timeout=self.hedge_after_s)
+        if done:
+            return first.result()
+        st.usage.append((time.time(), est))
+        tasks = {first, asyncio.create_task((self.hedge_with or b).complete(system, messages, tools))}
+        err = None
+        while tasks:
+            done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                if t.exception() is None:
+                    for p in tasks:
+                        p.cancel()
+                    res = t.result()
+                    res.latency_s = time.perf_counter() - t0
+                    res.backend += "(hedged)"
+                    return res
+                err = t.exception()
+        raise err
 
 
 def default_router(profile: str = "voice", max_wait_s: float = 3.0) -> Router:
@@ -252,4 +283,9 @@ def default_router(profile: str = "voice", max_wait_s: float = 3.0) -> Router:
         return Router([gem, gem_alt, groq_alt, groq_main], max_wait_s)
     if profile == "groq_only":
         return Router([groq_main, groq_alt], max_wait_s)
-    return Router([groq_main, groq_alt, groq_small, gem, gem_alt], max_wait_s)
+    hedge = GroqBackend("openai/gpt-oss-20b", extra={"reasoning_effort": "low", "include_reasoning": False})
+    if profile == "balanced":   # 120b quality when Groq is quick; 20b answers whenever 120b passes 0.8 s
+        return Router([groq_main, groq_alt, groq_small, gem], max_wait_s, hedge_after_s=0.8, hedge_with=hedge)
+    if profile == "fast":   # 20b first: ~4x faster, half the price; guardrails in code carry correctness
+        return Router([groq_small, groq_main, groq_alt, gem], max_wait_s, hedge_after_s=1.0, hedge_with=groq_main)
+    return Router([groq_main, groq_alt, groq_small, gem, gem_alt], max_wait_s, hedge_after_s=1.2, hedge_with=hedge)

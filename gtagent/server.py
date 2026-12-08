@@ -41,7 +41,7 @@ state: dict = {"repo": None, "engine": None, "router": None, "webrtc": None, "ac
 async def lifespan(app: FastAPI):
     state["repo"] = Repo()
     state["engine"] = RecoEngine(state["repo"])
-    state["router"] = default_router("voice")
+    state["router"] = default_router("fast")   # 20b first: p50 0.3 s/call vs 1.1 s, same harness pass rate
     from pipecat.transports.smallwebrtc.request_handler import SmallWebRTCRequestHandler
     state["webrtc"] = SmallWebRTCRequestHandler()
     yield
