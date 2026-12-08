@@ -1,0 +1,435 @@
+"""CallSession: the code-enforced state of one call.
+
+The LLM can only change the world through these methods (exposed as tools). Every rule in
+the brief's README that must never be broken lives here, not in the prompt:
+
+* identity gate          - no purchase data and no cart operations before the right party is confirmed
+* stock                  - never accept a quantity above distributor stock (minus other calls' holds)
+* units                  - never guess box/carton conversions
+* confirmation gate      - an order can only be placed if the cart is unchanged since the last
+                           full read-back AND the retailer's reply is an explicit yes
+* no discounts           - there is simply no tool that can apply one
+"""
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, time, timedelta
+from typing import Callable
+
+from gtagent import config
+from gtagent.data.repo import Repo
+from gtagent.domain.catalog import ProductResolver
+from gtagent.domain.units import to_selling_units
+from gtagent.reco.engine import RecoEngine, RetailerReco
+
+AFFIRMATIVE = [
+    "haan", "han", "haa", "ha ji", "haanji", "hanji", "ji haan", "ji", "theek", "thik", "ठीक", "हाँ", "हां", "हा",
+    "जी", "bilkul", "बिल्कुल", "confirm", "कन्फर्म", "kar do", "kar dijiye", "kardo", "कर दो", "कर दीजिए",
+    "bhej do", "bhej dijiye", "भेज दो", "भेज दीजिए", "yes", "yeah", "yep", "ok", "okay", "ओके", "sure",
+    "go ahead", "place it", "done", "chalega", "चलेगा", "sahi hai", "सही है", "पक्का", "pakka",
+    "சரி", "ஆமா", "ஆமாம்", "అవును", "సరే", "ಹೌದು", "ಸರಿ", "അതെ", "ശരി", "होय", "हो", "બરાબર", "હા",
+    "হ্যাঁ", "ঠিক আছে", "ହଁ", "ঠিক", "হয়",
+]
+NEGATIVE = [
+    "nahi", "nahin", "nai", "नहीं", "नही", "mat", "मत", "ruko", "रुको", "ruk", "wait", "no", "not", "don't",
+    "dont", "cancel", "galat", "गलत", "change", "badlo", "बदलो", "abhi nahi", "ek minute", "एक मिनट",
+    "இல்லை", "వద్దు", "ಬೇಡ", "വേണ്ട", "नको", "નહીં", "না", "ନା",
+]
+
+
+def _has_any(text: str, words: list[str]) -> bool:
+    t = " " + re.sub(r"[^\w\sऀ-෿']", " ", text.lower()) + " "
+    return any(f" {w} " in t or (len(w) > 3 and w in t) for w in words)
+
+
+def classify_confirmation(text: str) -> str:
+    """'yes' | 'no' | 'unclear'. Negation wins over affirmation ("haan, par ruko" -> no)."""
+    if _has_any(text, NEGATIVE):
+        return "no"
+    if _has_any(text, AFFIRMATIVE):
+        return "yes"
+    return "unclear"
+
+
+@dataclass
+class CartLine:
+    sku_id: str
+    label: str
+    qty: int
+    unit: str
+    unit_price: float
+    source: str
+
+    @property
+    def value(self) -> float:
+        return round(self.qty * self.unit_price, 2)
+
+
+@dataclass
+class CallSession:
+    repo: Repo
+    engine: RecoEngine
+    retailer_id: str
+    call_id: str = field(default_factory=lambda: "C" + uuid.uuid4().hex[:10].upper())
+    on_event: Callable[[dict], None] | None = None
+
+    verified: bool | None = None
+    cart: dict[str, CartLine] = field(default_factory=dict)
+    cart_version: int = 0
+    readback_version: int | None = None
+    order: dict | None = None
+    order_revision: int = 0
+    tasks: list[dict] = field(default_factory=list)
+    disposition: str | None = None
+    ended: bool = False
+    events: list[dict] = field(default_factory=list)
+    started_at: str = field(default_factory=lambda: datetime.now(config.IST).isoformat(timespec="seconds"))
+
+    def __post_init__(self):
+        self.retailer = self.repo.retailers[self.retailer_id]
+        self.pref = self.repo.preferences[self.retailer_id]
+        self.reco: RetailerReco = self.engine.for_retailer(self.retailer_id)
+        self.resolver = ProductResolver(self.repo.products)
+        self.history_skus = {h.sku_id for h in self.repo.history_for(self.retailer_id)}
+
+    # ------------------------------------------------------------------ events (UI + trace)
+    def emit(self, kind: str, **data) -> None:
+        ev = {"type": kind, "t": datetime.now(config.IST).isoformat(timespec="milliseconds"), **data}
+        self.events.append(ev)
+        if self.on_event:
+            try:
+                self.on_event(ev)
+            except Exception:
+                pass
+
+    def _cart_view(self) -> dict:
+        lines = [
+            {"sku_id": l.sku_id, "product": l.label, "qty": l.qty, "unit": l.unit,
+             "unit_price": l.unit_price, "value": l.value, "source": l.source}
+            for l in self.cart.values()
+        ]
+        return {"lines": lines, "total_value": round(sum(l["value"] for l in lines), 2),
+                "cart_version": self.cart_version}
+
+    def _gate(self) -> dict | None:
+        if self.ended:
+            return {"status": "error", "message": "Call already ended."}
+        if self.verified is not True:
+            return {"status": "error",
+                    "message": "Identity not verified. Confirm you are speaking to the right shop first (verify_identity)."}
+        return None
+
+    def _available(self, sku_id: str) -> int:
+        stock = self.repo.stock[(self.retailer.distributor_id, sku_id)].stock
+        return max(0, stock - self.repo.reserved_by_others(self.retailer.distributor_id, sku_id, self.call_id))
+
+    def _product_info(self, sku_id: str) -> dict:
+        p = self.repo.products[sku_id]
+        avail = self._available(sku_id)
+        h = self.repo.history_line(self.retailer_id, sku_id)
+        info = {
+            "sku_id": sku_id, "product": p.label, "brand": p.brand, "selling_unit": p.selling_unit,
+            "price_inr": p.price, "mrp_inr": p.mrp, "available_units": avail,
+            "stock_status": "out_of_stock" if avail <= 0 else ("low" if avail <= 15 else "available"),
+        }
+        if h:
+            info["last_ordered_qty"] = h.last_qty
+            info["days_since_last_order"] = h.days_since
+        if avail <= 0:
+            alt = self.engine.alternative_for(self.retailer_id, sku_id)
+            if alt:
+                info["in_stock_alternative"] = {"sku_id": alt, "product": self.repo.products[alt].label,
+                                                "price_inr": self.repo.products[alt].price,
+                                                "available_units": self._available(alt)}
+        return info
+
+    # ================================================================== TOOLS
+    def verify_identity(self, is_right_party: bool, speaker_name: str | None = None) -> dict:
+        if self.ended:
+            return {"status": "error", "message": "Call already ended."}
+        self.verified = bool(is_right_party)
+        self.emit("identity", verified=self.verified, speaker=speaker_name)
+        if not self.verified:
+            self.disposition = "WRONG_PARTY"
+            return {"status": "wrong_party",
+                    "instruction": "Apologise for the trouble and end the call politely (end_call WRONG_PARTY). "
+                                   "Do not mention any order, product or purchase details."}
+        from gtagent.reco.brief import render_brief
+        callback = self.repo.open_callback(self.retailer_id)
+        return {"status": "verified", "retailer_brief": render_brief(self, callback)}
+
+    def find_product(self, query: str) -> dict:
+        if (g := self._gate()):
+            return g
+        res = self.resolver.resolve(query, self.history_skus)
+        out: dict = {"status": res.status, "note": res.note}
+        if res.sku_id:
+            out["product"] = self._product_info(res.sku_id)
+        if res.candidates:
+            out["candidates"] = [
+                {**self._product_info(s), "previously_bought": s in self.history_skus} for s in res.candidates[:5]
+            ]
+        self.emit("tool_find_product", query=query, result=out["status"],
+                  skus=[res.sku_id] if res.sku_id else (res.candidates or []))
+        return out
+
+    def set_order_line(self, sku_id: str, quantity, unit: str = "piece", source: str = "requested",
+                       confirmed_unusual_quantity: bool = False) -> dict:
+        if (g := self._gate()):
+            return g
+        sku_id = (sku_id or "").upper()
+        if sku_id not in self.repo.products:
+            return {"status": "error", "message": f"Unknown SKU '{sku_id}'. Use find_product first."}
+        p = self.repo.products[sku_id]
+        q = to_selling_units(quantity, unit, p)
+        if q.status != "ok":
+            self.emit("decision", decision="clarify_quantity", sku_id=sku_id, product=p.label,
+                      reason=q.note, quantity=quantity, unit=unit)
+            return {"status": q.status, "message": q.note}
+        units = q.units
+        avail = self._available(sku_id)
+        if avail <= 0:
+            info = self._product_info(sku_id)
+            self.emit("decision", decision="blocked_out_of_stock", sku_id=sku_id, product=p.label,
+                      reason=f"distributor {self.retailer.distributor_id} has 0 available",
+                      alternative=info.get("in_stock_alternative"))
+            return {"status": "out_of_stock", "message": f"{p.label} is out of stock at the distributor. Not added.",
+                    "in_stock_alternative": info.get("in_stock_alternative")}
+        if units > avail:
+            self.emit("decision", decision="blocked_exceeds_stock", sku_id=sku_id, product=p.label,
+                      reason=f"requested {units} > available {avail}")
+            return {"status": "exceeds_stock", "requested_units": units, "available_units": avail,
+                    "message": f"Only {avail} available. Not changed. Ask whether to take {avail} now "
+                               f"(rest can be followed up) or revise."}
+        h = self.repo.history_line(self.retailer_id, sku_id)
+        hist_max = max(h.last_qty, h.prev_qty, h.avg_monthly_qty) if h else 0
+        unusual = (h and units > config.ANOMALY_QTY_MULTIPLE * hist_max) or (not h and units > 50)
+        if unusual and not confirmed_unusual_quantity:
+            self.emit("decision", decision="confirm_unusual_qty", sku_id=sku_id, product=p.label,
+                      reason=f"{units} vs historical max {hist_max:g}")
+            return {"status": "confirm_unusual_quantity", "requested_units": units,
+                    "historical_max": hist_max,
+                    "message": "Quantity is unusually high vs this shop's history (possible mishearing). "
+                               "Repeat the number to the retailer; if they confirm, call again with "
+                               "confirmed_unusual_quantity=true."}
+        if units < p.moq:
+            return {"status": "below_moq", "message": f"Minimum order is {p.moq}."}
+
+        prev = self.cart.get(sku_id)
+        self.cart[sku_id] = CartLine(sku_id, p.label, units, p.selling_unit, p.price,
+                                     prev.source if prev and source == "requested" else source)
+        self.cart_version += 1
+        self.repo.hold(self.call_id, self.retailer.distributor_id, sku_id, units)
+        view = self._cart_view()
+        out = {"status": "ok", "line": {"product": p.label, "qty": units, "unit": p.selling_unit,
+                                        "value": round(units * p.price, 2)},
+               "cart": view, "note": "Cart changed: a full read-back is required before confirming."}
+        if q.note:
+            out["conversion_note"] = q.note
+        if view["total_value"] > self.reco.order_value_ceiling:
+            out["warning"] = (f"Order value ₹{view['total_value']:.0f} is unusually high for this shop "
+                              f"(typical ₹{self.pref.typical_order_value:.0f}); double-check quantities in read-back.")
+        self.emit("cart", action="set", sku_id=sku_id, product=p.label, qty=units,
+                  previous_qty=prev.qty if prev else None, source=self.cart[sku_id].source, cart=view,
+                  reason=self._reason_for(sku_id, units))
+        return out
+
+    def _reason_for(self, sku_id: str, units: int) -> str:
+        line = next((l for l in self.reco.lines if l.sku_id == sku_id), None)
+        if line:
+            return f"suggested {line.suggested_qty} ({line.reason})"
+        if self.reco.cross_sell and self.reco.cross_sell.sku_id == sku_id:
+            return f"cross-sell: {self.reco.cross_sell.reason}"
+        return "retailer request (no purchase history for this SKU)"
+
+    def remove_order_line(self, sku_id: str) -> dict:
+        if (g := self._gate()):
+            return g
+        sku_id = (sku_id or "").upper()
+        if sku_id not in self.cart:
+            return {"status": "error", "message": "That product is not in the order.", "cart": self._cart_view()}
+        line = self.cart.pop(sku_id)
+        self.cart_version += 1
+        self.repo.release(self.call_id, sku_id)
+        view = self._cart_view()
+        self.emit("cart", action="remove", sku_id=sku_id, product=line.label, cart=view)
+        return {"status": "ok", "removed": line.label, "cart": view,
+                "note": "Cart changed: a full read-back is required before confirming."}
+
+    def read_back_order(self) -> dict:
+        if (g := self._gate()):
+            return g
+        view = self._cart_view()
+        if not view["lines"]:
+            return {"status": "empty", "message": "No items in the order yet."}
+        self.readback_version = self.cart_version
+        self.emit("readback", cart=view)
+        return {"status": "ok", **view,
+                "instruction": "Read EVERY line (product, pack size, quantity) and the total in rupees, then ask "
+                               "for an explicit yes. After their reply, call confirm_order with their exact words."}
+
+    def confirm_order(self, retailer_reply: str) -> dict:
+        if (g := self._gate()):
+            return g
+        if not self.cart:
+            return {"status": "error", "message": "Order is empty."}
+        if self.readback_version != self.cart_version:
+            self.emit("decision", decision="confirm_blocked", reason="cart changed since last read-back")
+            return {"status": "readback_required",
+                    "message": "The order changed after the last read-back (or was never read back). "
+                               "Call read_back_order and read the full updated order first."}
+        verdict = classify_confirmation(retailer_reply)
+        if verdict != "yes":
+            self.emit("decision", decision="confirm_blocked", reason=f"reply not an explicit yes ({verdict})",
+                      reply=retailer_reply)
+            return {"status": "not_confirmed", "verdict": verdict,
+                    "message": "The reply is not an explicit confirmation. Ask clearly whether to place the order, "
+                               "or what to change."}
+        view = self._cart_view()
+        if self.order and self.order.get("cart_version") == self.cart_version:
+            return {"status": "already_placed", "order_id": self.order["order_id"]}
+        self.order_revision += 1
+        now = datetime.now(config.IST).isoformat(timespec="seconds")
+        order_id = self.order["order_id"] if self.order else f"ORD-{self.retailer_id}-{uuid.uuid4().hex[:6].upper()}"
+        record = {
+            "order_id": order_id,
+            "revision": self.order_revision,
+            "idempotency_key": f"{self.call_id}:{self.cart_version}",
+            "call_id": self.call_id,
+            "channel": "ai_telecall",
+            "retailer_id": self.retailer_id,
+            "retailer_name": self.retailer.name,
+            "distributor_id": self.retailer.distributor_id,
+            "business_date": config.BUSINESS_DATE.isoformat(),
+            "lines": [
+                {"sku_id": l["sku_id"], "product": l["product"],
+                 "pack_size": self.repo.products[l["sku_id"]].pack_size,
+                 "qty_units": l["qty"], "selling_unit": l["unit"], "unit_price_inr": l["unit_price"],
+                 "line_value_inr": l["value"], "source": l["source"],
+                 "stock_at_capture": self.repo.stock[(self.retailer.distributor_id, l["sku_id"])].stock}
+                for l in view["lines"]
+            ],
+            "order_value_inr": view["total_value"],
+            "currency": "INR",
+            "price_basis": "distributor_billing_price",
+            "status": "CONFIRMED",
+            "confirmation": {"status": "explicit_yes", "retailer_utterance": retailer_reply,
+                             "cart_version": self.cart_version, "confirmed_at": now},
+            "created_at": now,
+            "cart_version": self.cart_version,
+        }
+        self.repo.save_order(record)
+        self.repo.commit_reservations(self.call_id)
+        self._push_to_dms(record)
+        self.order = record
+        self.disposition = "ORDER_PLACED"
+        self.emit("order", order=record)
+        return {"status": "placed", "order_id": order_id, "order_value_inr": view["total_value"],
+                "instruction": "Thank the retailer, mention the order is placed with their distributor, and close."}
+
+    def _push_to_dms(self, record: dict) -> None:
+        """Mock distributor-DMS integration: outbox file per order (idempotency key in the name)."""
+        outbox = config.RUNS_DIR / "dms_outbox"
+        outbox.mkdir(parents=True, exist_ok=True)
+        fname = f"{record['order_id']}_r{record['revision']}.json"
+        (outbox / fname).write_text(json.dumps(record, ensure_ascii=False, indent=2))
+
+    def schedule_callback(self, day: str, time_hhmm: str, note: str = "") -> dict:
+        if self.ended:
+            return {"status": "error", "message": "Call already ended."}
+        base = config.BUSINESS_DATE
+        d = (day or "today").strip().lower()
+        if d in ("today", "aaj"):
+            target = base
+        elif d in ("tomorrow", "kal"):
+            target = base + timedelta(days=1)
+        else:
+            try:
+                target = datetime.fromisoformat(d).date()
+            except ValueError:
+                return {"status": "error", "message": "day must be today, tomorrow or YYYY-MM-DD"}
+        try:
+            hh, mm = [int(x) for x in time_hhmm.split(":")[:2]]
+            t = time(hh, mm)
+        except Exception:
+            return {"status": "error", "message": "time_hhmm must be HH:MM (24h)"}
+        lo, hi = config.CALLING_HOURS
+        adjusted = False
+        if t < lo:
+            t, adjusted = lo, True
+        if t > hi:
+            target, t, adjusted = target + timedelta(days=1), lo, True
+        due = datetime.combine(target, t, tzinfo=config.IST)
+        task = self._task("callback", due_at=due.isoformat(), note=note,
+                          preferred_window=self.pref.calling_window)
+        self.disposition = self.disposition or "CALLBACK"
+        return {"status": "scheduled", "callback_at": due.strftime("%d %b %H:%M"), "adjusted_to_calling_hours": adjusted,
+                "task_id": task["task_id"]}
+
+    def record_issue(self, issue_type: str, details: str, wants_human_callback: bool = False) -> dict:
+        if self.ended:
+            return {"status": "error", "message": "Call already ended."}
+        it = (issue_type or "").lower()
+        if it not in ("complaint", "escalation", "market_insight", "discount_request"):
+            return {"status": "error", "message": "issue_type must be complaint|escalation|market_insight|discount_request"}
+        task_type = "market_insight" if it in ("market_insight", "discount_request") else it
+        task = self._task(task_type, subtype=it, details=details, wants_human_callback=bool(wants_human_callback),
+                          route_to=f"{self.retailer.distributor_id} sales rep / ASM")
+        if it == "escalation" or wants_human_callback:
+            self.disposition = "ESCALATED" if not self.order else self.disposition
+        elif it == "complaint" and not self.order:
+            self.disposition = self.disposition or "COMPLAINT"
+        msg = {"complaint": "Complaint ticket created; sales team will follow up.",
+               "escalation": "Escalated to a human sales representative; they will call back.",
+               "market_insight": "Insight logged for the sales team.",
+               "discount_request": "Discount request noted for the sales team. Do NOT promise anything."}[it]
+        return {"status": "recorded", "ticket_id": task["task_id"], "message": msg}
+
+    def set_do_not_call(self, reason: str = "") -> dict:
+        self.repo.add_dnc(self.retailer_id, self.call_id, reason)
+        self.disposition = "DNC"
+        self.emit("dnc", reason=reason)
+        return {"status": "recorded", "instruction": "Apologise, confirm they will not be called again, end the call."}
+
+    def end_call(self, disposition: str | None = None, summary: str = "") -> dict:
+        if self.ended:
+            return {"status": "already_ended"}
+        if not self.order:
+            self.repo.release(self.call_id)
+        final = self.disposition or (disposition or "NO_ORDER").upper()
+        if self.order:
+            final = "ORDER_PLACED"
+        self.disposition = final
+        self.ended = True
+        self.emit("call_end", disposition=final, summary=summary)
+        return {"status": "ended", "disposition": final}
+
+    def _task(self, kind: str, **payload) -> dict:
+        task = {"task_id": f"T-{kind[:3].upper()}-{uuid.uuid4().hex[:6].upper()}", "call_id": self.call_id,
+                "retailer_id": self.retailer_id, "retailer_name": self.retailer.name, "type": kind, "status": "open",
+                "created_at": datetime.now(config.IST).isoformat(timespec="seconds"), **payload}
+        self.repo.save_task(task)
+        self.tasks.append(task)
+        self.emit("task", task=task)
+        return task
+
+    # ------------------------------------------------------------------ dispatch
+    def call_tool(self, name: str, args: dict) -> dict:
+        fn = getattr(self, name, None)
+        if name not in TOOL_NAMES or fn is None:
+            return {"status": "error", "message": f"Unknown tool {name}"}
+        try:
+            result = fn(**(args or {}))
+        except TypeError as e:
+            result = {"status": "error", "message": f"Bad arguments: {e}"}
+        self.emit("tool", name=name, args=args, result=result)
+        return result
+
+
+TOOL_NAMES = {
+    "verify_identity", "find_product", "set_order_line", "remove_order_line", "read_back_order", "confirm_order",
+    "schedule_callback", "record_issue", "set_do_not_call", "end_call",
+}
