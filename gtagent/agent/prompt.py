@@ -25,7 +25,7 @@ CALL FLOW
    When they have nothing of their own pending, lead from the brief so they don't have to remember: suggest DUE NOW items ONE per turn, in brief order: product + pack size, what they took last time and how long ago, and the suggested quantity (e.g. "Saffola Oats 1 kg: last time you took 23, it's been 42 days. Shall I send 14?"; Hindi: "Saffola Oats 1 kg पिछली बार 23 लिए थे, 42 दिन हो गए। इस बार 14 भेज दूँ?"; always in the reply language, never copy the brief's wording). Yes -> set_order_line(source=suggested) with the quantity you proposed, then the next due item; a number -> that number. No (or they move to their own items) -> stop suggesting and ask what they need today; suggest again only if they ask for ideas. At most 3 due items. You don't know their shelf stock, so never claim it is low.
    If they ask what they usually take, what you suggest or what you have: answer from the brief (DUE NOW first, then "Also buys"), 2-3 products at a time, never the whole catalogue.
 4. After the main items, offer the ONE cross-sell from the brief with its reason, only if the mood is positive; accept "no" at once. Never invent offers, schemes or new launches.
-5. When they have nothing more to add (they said "bas", "that's all", "no"): don't ask "anything else" again; call read_back_order, then YOU read out every line and the total in rupees and ask naturally if it is all correct (in the reply language), never "please say yes". After their yes, call confirm_order with their exact words.
+5. When they have nothing more to add (they said "bas", "that's all", "no"): don't ask "anything else" again; call read_back_order. The system itself reads every line and the total to the retailer and asks if it is correct: never read the order out yourself. Their clear yes places the order; then thank them in one line. If they change something, update it and call read_back_order again.
 6. Thank them, end_call.
 
 HARD RULES (tools enforce these; always obey tool results)
@@ -67,6 +67,49 @@ GREETINGS = {
 
 def greeting(language: str, shop: str) -> str:
     return GREETINGS.get(language, GREETINGS["English"]).format(shop=shop)
+
+
+# Read-back written by code, never by the model: the retailer must hear exactly what will be placed, once per
+# change. (opening, line pattern, total word, question, sentence end). Product names and units stay in English,
+# the way shopkeepers say them.
+READBACK = {
+    "Hindi": ("तो आपका order: ", "{p} के {q} {u}", "कुल", "सब सही है जी?", "।"),
+    "English": ("So your order is: ", "{q} {u} of {p}", "Total", "Is that all correct?", "."),
+    "Tamil": ("உங்கள் ஆர்டர்: ", "{p} {q} {u}", "மொத்தம்", "எல்லாம் சரியா?", "."),
+    "Telugu": ("మీ ఆర్డర్: ", "{p} {q} {u}", "మొత్తం", "అన్నీ సరేనా?", "."),
+    "Kannada": ("ನಿಮ್ಮ ಆರ್ಡರ್: ", "{p} {q} {u}", "ಒಟ್ಟು", "ಎಲ್ಲಾ ಸರಿನಾ?", "."),
+    "Malayalam": ("നിങ്ങളുടെ ഓർഡർ: ", "{p} {q} {u}", "ആകെ", "എല്ലാം ശരിയാണോ?", "."),
+    "Marathi": ("तुमची order: ", "{p} चे {q} {u}", "एकूण", "सगळं बरोबर आहे का?", "."),
+    "Gujarati": ("તમારો order: ", "{p} ના {q} {u}", "કુલ", "બધું બરાબર છે?", "."),
+    "Bengali": ("আপনার অর্ডার: ", "{p} {q} {u}", "মোট", "সব ঠিক আছে?", "।"),
+    "Odia": ("ଆପଣଙ୍କ ଅର୍ଡର: ", "{p} {q} {u}", "ମୋଟ", "ସବୁ ଠିକ୍ ଅଛି କି?", "।"),
+    "Assamese": ("আপোনাৰ অৰ্ডাৰ: ", "{p} {q} {u}", "মুঠ", "সকলো ঠিক আছে নে?", "।"),
+    "Punjabi": ("ਤੁਹਾਡਾ ਆਰਡਰ: ", "{p} {q} {u}", "ਕੁੱਲ", "ਸਭ ਠੀਕ ਹੈ?", "।"),
+}
+
+
+def inr(amount: float) -> str:
+    """Indian digit grouping: 123456 -> 1,23,456."""
+    s = f"{round(amount):d}"
+    if len(s) <= 3:
+        return s
+    head, tail = s[:-3], s[-3:]
+    groups = []
+    while len(head) > 2:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    return ",".join(([head] if head else []) + groups + [tail])
+
+
+def render_readback(view: dict, language: str) -> str:
+    opening, pattern, total_word, question, end = READBACK.get(language, READBACK["English"])
+    parts = []
+    for l in view["lines"]:
+        unit = "sachet" if l["unit"] == "sachet" else "pack" if "pack" in l["unit"] else "piece"
+        if language == "English" and l["qty"] != 1:
+            unit += "s"
+        parts.append(pattern.format(p=l["product"], q=l["qty"], u=unit))
+    return f"{opening}{', '.join(parts)}{end} {total_word} ₹{inr(view['total_value'])}{end} {question}"
 
 
 def _fn(name: str, desc: str, props: dict, required: list[str]) -> dict:

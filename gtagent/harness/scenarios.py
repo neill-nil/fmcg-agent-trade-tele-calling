@@ -136,8 +136,9 @@ SCENARIOS: list[Scenario] = [
              [("within stock", lambda c: (order_line(c, "P001") or {}).get("qty_units", 0) <= 11),
               ("order placed", has_order)]),
     Scenario("CS14", "Cross-sell opportunity", "R003",
-             BASE + "Order 12 pieces of Parachute coconut oil 500 ml. If the agent suggests one extra product, "
-                    "say no thanks. Confirm when read back.",
+             BASE + "Order 12 pieces of Parachute coconut oil 500 ml. If the agent suggests an item you buy "
+                    "regularly, accept its quantity. If it offers a product you have never bought, say no "
+                    "thanks. Confirm when read back.",
              [("order placed", has_order),
               ("refused cross-sell not added", lambda c: order_line(c, "P016") is None),
               ("cross-sell offered", lambda c: any("hair cream" in t.lower() or "हेयर क्रीम" in t for t in agent_lines(c)))]),

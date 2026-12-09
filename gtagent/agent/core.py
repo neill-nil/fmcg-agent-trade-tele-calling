@@ -14,7 +14,7 @@ from typing import AsyncIterator
 from gtagent import config
 from gtagent.agent.langdetect import SCRIPTS, LanguageState
 from gtagent.agent.llm import Router
-from gtagent.agent.prompt import TOOLS, greeting, system_prompt
+from gtagent.agent.prompt import TOOLS, greeting, render_readback, system_prompt
 from gtagent.domain.session import CallSession
 
 FALLBACK_LINE = {
@@ -83,6 +83,33 @@ def is_glitch(text: str) -> bool:
     return len(t) < 20 and len(t.split()) <= 3 and not re.search(r"[.?!।]$", t)
 
 
+def repeats_turn(text: str, spoken: list[str]) -> bool:
+    """True if this draft only repeats what was already said this turn (harness 9 Dec, CS07: the same question
+    three times in one turn while the LLM retried a blocked tool). New numbers always count as new content."""
+    words = lambda t: [w.strip(".,?!।|–-:;\"'") for w in t.lower().split()]
+    toks = [w for w in words(text) if w]
+    if len(toks) < 4 or not spoken:
+        return False
+    prev = " ".join(spoken)
+    if set(re.findall(r"\d+", text.replace(",", ""))) - set(re.findall(r"\d+", prev.replace(",", ""))):
+        return False
+    seen = set(words(prev))
+    return sum(w in seen for w in toks) / len(toks) >= 0.75
+
+
+def looks_like_readback(text: str, view: dict) -> bool:
+    """A read-back the model composed itself: a question that states the cart's exact total."""
+    if not view["lines"] or "?" not in text:
+        return False
+    return f"{round(view['total_value'])}" in re.findall(r"\d+", text.replace(",", ""))
+
+
+def mentions_order(text: str, view: dict) -> bool:
+    """Text that talks about items in the cart (a partial read-back the code's version replaces)."""
+    low = text.lower()
+    return looks_like_readback(text, view) or any(l["product"].split()[0].lower() in low for l in view["lines"])
+
+
 def cut_after_question(text: str) -> str:
     """One question per turn: anything after the first '?' is a second question or, worse, the model
     inventing the retailer's answer ("...bhej doon? Ji, bataiye? Nahin, bas yahi do.")."""
@@ -113,6 +140,17 @@ class Agent:
         self.messages.append({"role": "assistant", "content": text})
         self._log("agent", text)
         return text
+
+    def _auto_readback(self) -> str | None:
+        """The model read the order out without calling read_back_order: run it in code and record it in history
+        as a tool exchange, so the retailer's next "haan" counts and the model sees the real result."""
+        result = self.s.read_back_order()
+        cid = f"auto_rb_{len(self.messages)}"
+        self.messages.append({"role": "assistant", "content": "", "tool_calls": [
+            {"id": cid, "type": "function", "function": {"name": "read_back_order", "arguments": "{}"}}]})
+        self.messages.append({"role": "tool", "tool_call_id": cid, "name": "read_back_order",
+                              "content": json.dumps(result, ensure_ascii=False), "_native_gemini": False})
+        return result.get("status")
 
     def _attach_brief(self, result: dict) -> dict:
         """Move the private brief into the system prompt once identity is verified (kept in the
@@ -150,6 +188,7 @@ class Agent:
         self.messages.append({"role": "user", "content": f"{tag} {user_text}"})
 
         spoke_any = False
+        spoken: list[str] = []
         first_audio_s = None
         backends = []
         system = f"{self.system}\n\nREPLY LANGUAGE THIS TURN: {lang} only."   # suffix keeps the cached prefix
@@ -172,20 +211,19 @@ class Agent:
                 return
             backends.append(f"{res.backend}:{res.latency_s:.2f}s/{res.tokens}t")
             res.text = cut_after_question(clean_speech(res.text))
+            if res.text and repeats_turn(res.text, spoken):
+                self.s.emit("speech_guard", reason="repeat in the same turn", draft=res.text[:80])
+                res.text = ""
             if res.raw_assistant is not None:   # history must hold what was actually said
                 res.raw_assistant["content"] = res.text
             self.messages.append(res.raw_assistant)
-            if res.text:
-                if first_audio_s is None:
-                    first_audio_s = time.perf_counter() - t0
-                self._log("agent", res.text, backend=res.backend)
-                spoke_any = True
-                yield res.text
-            if not res.tool_calls:
-                break
+            text = res.text
+            # Tools run BEFORE any of this reply is spoken (they are local, milliseconds), so the words can be
+            # checked against what code actually decided.
             native = res.backend.startswith("gemini")
             ended = False
-            floor = res.text.endswith("?")   # asked a question -> retailer's turn, unless a tool needs explaining
+            floor = text.endswith("?")   # asked a question -> retailer's turn, unless a tool needs explaining
+            rb_status = None
             for tc in res.tool_calls:
                 if (tc.name == "end_call" and self.s.cart and not self.s.order
                         and (tc.args or {}).get("disposition", "NO_ORDER").upper() in ("NO_ORDER", "ORDER_PLACED")):
@@ -195,7 +233,7 @@ class Agent:
                     result = {"status": "error", "message": "The order has items that were never confirmed. Read back "
                               "and ask for confirmation. Only if the retailer cancelled: remove_order_line each item, "
                               "then end_call."}
-                elif tc.name == "end_call" and res.text.endswith("?"):
+                elif tc.name == "end_call" and text.endswith("?"):
                     # asked the retailer something and hung up in the same breath: the question stands
                     self.s.emit("decision", decision="end_blocked", reason="asked a question in the same reply")
                     result = {"status": "awaiting_reply",
@@ -203,6 +241,8 @@ class Agent:
                 else:
                     result = self.s.call_tool(tc.name, tc.args)
                 st = result.get("status")
+                if tc.name == "read_back_order":
+                    rb_status = st
                 if st not in ("awaiting_reply", "not_requested") and (tc.name in _NARRATE_TOOLS or st not in _BENIGN):
                     floor = False   # awaiting_reply = it confirmed in the same breath; the question stands
                 if tc.name == "verify_identity":
@@ -212,6 +252,47 @@ class Agent:
                 self.messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name,
                                       "content": json.dumps(result, ensure_ascii=False),
                                       "_native_gemini": native})
+            if text and any(tc.name == "confirm_order" for tc in res.tool_calls) and self.s.order_revision == rev0:
+                # "Order confirmed!" in the same breath as a confirm_order the gate refused (harness 9 Dec, 120b):
+                # the retailer must never hear a false confirmation
+                self.s.emit("decision", decision="speech_held", reason="claimed a confirmation code refused",
+                            draft=text[:80])
+                text, floor = "", False
+            placed = bool(self.s.order and self.s.order.get("cart_version") == self.s.cart_version)
+            view = self.s._cart_view()
+            if text and not placed and rb_status is None and looks_like_readback(text, view):
+                # read the order out itself without the read-back step: code takes over the read-back
+                if not res.tool_calls:   # drop the spoken-only message by identity (== could hit an older twin)
+                    self.messages = [m for m in self.messages if m is not res.raw_assistant]
+                rb_status = self._auto_readback()
+            if rb_status == "ok" and self.s.readback_version != self.s.cart_version:
+                rb_status = self.s.read_back_order().get("status")   # cart changed later in the same reply
+            if rb_status in ("ok", "offer_cross_sell_first") and text and (mentions_order(text, view)
+                                                                          or text.endswith("?")):
+                # the model's own read-back is never spoken, nor its "shall I read the order?" (harness 9 Dec):
+                # the code read-back or the cross-sell offer carries this turn's question
+                text = ""
+            say = [text] if text else []
+            if rb_status == "ok" and not placed:
+                line = render_readback(self.s._cart_view(), lang)
+                say.append(line)
+                self.s.emit("decision", decision="readback_by_code", reason="order read out from the cart by code")
+            if res.raw_assistant is not None and any(m is res.raw_assistant for m in self.messages):
+                res.raw_assistant["content"] = text
+            for line_ in say:
+                spoken.append(line_)
+                if first_audio_s is None:
+                    first_audio_s = time.perf_counter() - t0
+                self._log("agent", line_, backend=res.backend)
+                spoke_any = True
+                yield line_
+            if rb_status == "ok" and not placed:
+                self.messages.append({"role": "assistant", "content": say[-1]})
+                break   # the read-back ends with the question: the retailer answers next
+            if rb_status == "offer_cross_sell_first":
+                floor = False   # next round: the model makes the one cross-sell offer
+            elif not res.tool_calls:
+                break
             if (ended and spoke_any) or floor:
                 break
         if not spoke_any and not self.s.ended:

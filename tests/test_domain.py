@@ -263,6 +263,21 @@ def test_cross_sell_offered_once_before_readback(repo, engine):
     assert s.read_back_order()["status"] == "ok"
 
 
+def test_cross_sell_still_offered_once_after_a_declined_suggestion(repo, engine):
+    """User decision 9 Dec: the one new-product offer is separate from due-item suggestions, so it stays."""
+    s = CallSession(repo, engine, "R003")
+    if not s.reco.cross_sell:
+        pytest.skip("no cross-sell idea for this retailer")
+    s.hear("haan ji"); s.verify_identity(True)
+    l = s.reco.replenish[0]
+    s.note_agent(f"{repo.products[l.sku_id].product_name} {repo.products[l.sku_id].pack_size}, {l.suggested_qty} भेज दूँ?")
+    s.hear("nahi")
+    s.note_agent("ठीक है, आज क्या भेजना है?"); s.hear("Parachute 500 ml ke 12 piece"); s.set_order_line("P001", 12, "piece")
+    assert s.read_back_order()["status"] == "offer_cross_sell_first"
+    s.hear("nahi")
+    assert s.read_back_order()["status"] == "ok"                           # once only
+
+
 def test_quantity_must_be_what_retailer_said(repo, engine):
     """Voice check 8 Dec: retailer said 4, LLM set our suggested 7."""
     s = CallSession(repo, engine, "R027")
@@ -355,6 +370,114 @@ def test_no_hang_up_right_after_asking_a_question(repo, engine):
     s.hear("haan ji"); s.verify_identity(True)
     _run(agent, "order देना चाहते हैं।")
     assert not s.ended                              # the question stands; wait for the retailer
+
+
+class _SequenceLLM:
+    """Returns scripted (text, tool_calls) replies in order, then silence."""
+    def __init__(self, replies):
+        self.replies = list(replies)
+
+    async def complete(self, system, messages, tools, force_text=False):
+        from gtagent.agent.llm import LLMResult
+        text, tcs = self.replies.pop(0) if self.replies else ("", [])
+        raw = {"role": "assistant", "content": text,
+               "tool_calls": [{"id": t.id, "type": "function", "function": {"name": t.name, "arguments": "{}"}}
+                              for t in tcs] or None}
+        return LLMResult(text, list(tcs), "scripted", 0.0, 0, raw)
+
+
+def test_no_false_order_confirmed_when_code_refuses(repo, engine):
+    """Harness 9 Dec (120b, CS05): it said "Order confirmed" in the same breath as a confirm_order the gate refused
+    (no read-back yet), so the retailer was told the order was placed and nothing was placed."""
+    from gtagent.agent.core import Agent
+    from gtagent.agent.llm import ToolCall
+    s = _live(repo, engine)
+    s.hear("Parachute 500 ml ke 4 piece"); s.set_order_line("P001", 4, "piece")
+    agent = Agent(s, _SequenceLLM([
+        ("Order confirmed, thank you!", [ToolCall("c1", "confirm_order", {"retailer_reply": "yes"})]),
+        ("Parachute Coconut Oil 500 ml, 4 piece. सही है?", [ToolCall("r1", "read_back_order", {})]),
+    ]))
+    said = _run(agent, "yes, confirm it")
+    assert not s.order and not any("confirmed" in x.lower() for x in said) and any("सही" in x for x in said)
+    assert any(e.get("decision") == "speech_held" for e in s.events)
+    agent.llm = _SequenceLLM([("Order confirmed, thank you!", [ToolCall("c2", "confirm_order", {"retailer_reply": "haan"})])])
+    said = _run(agent, "haan sahi hai")                 # after a real read-back the same words are true
+    assert s.order and any("confirmed" in x.lower() for x in said)
+
+
+def test_same_question_not_spoken_twice_in_one_turn(repo, engine):
+    from gtagent.agent.core import Agent, repeats_turn
+    from gtagent.agent.llm import ToolCall
+    q = "2 box में कितने piece Parachute Coconut Oil 500 ml हैं?"
+    assert repeats_turn("2 बॉक्स में कितने piece Parachute Coconut Oil 500 ml होते हैं?", [q])
+    assert not repeats_turn("Parachute 500 ml 15 piece, कुल ₹2640. सही है?", ["Parachute 500 ml 10 piece, कुल ₹1760. सही है?"])
+    assert not repeats_turn("10 piece जोड़ दिए। Saffola Oats 1 kg पिछली बार 7 लिए थे, इस बार 9 भेज दूँ?", ["10 piece जोड़ दिए।"])
+    s = _live(repo, engine); s.hear("Parachute coconut oil 500 ml chahiye. 2 box bhej do.")
+    agent = Agent(s, _SequenceLLM([(q, [ToolCall("a", "set_order_line", {"sku_id": "P001", "quantity": 48})]),
+                                   (q, [ToolCall("b", "set_order_line", {"sku_id": "P001", "quantity": 24})]), (q, [])]))
+    assert _run(agent, "2 box bhej do") == [q]
+
+
+def test_readback_text_is_written_by_code():
+    from gtagent.agent.prompt import inr, render_readback
+    view = {"lines": [{"product": "Parachute Coconut Oil 500 ml", "qty": 15, "unit": "piece"},
+                      {"product": "Saffola Gold 1 litre", "qty": 1, "unit": "1-litre pack"}], "total_value": 2850.0}
+    assert render_readback(view, "Hindi") == ("तो आपका order: Parachute Coconut Oil 500 ml के 15 piece, Saffola Gold "
+                                              "1 litre के 1 pack। कुल ₹2,850। सब सही है जी?")
+    assert render_readback(view, "English").startswith("So your order is: 15 pieces of Parachute Coconut Oil 500 ml, "
+                                                       "1 pack of Saffola Gold 1 litre.")
+    assert inr(123456) == "1,23,456" and inr(704) == "704" and inr(14632) == "14,632"
+
+
+def test_model_readback_is_replaced_and_one_yes_places_the_order(repo, engine):
+    """Harness 9 Dec (CS04): the model read the order out itself, skipped the read-back step, and the retailer had
+    to say yes four times. Now code speaks the read-back from the cart, and the first clear yes places it."""
+    from gtagent.agent.core import Agent
+    from gtagent.agent.llm import ToolCall
+    s = _live(repo, engine)
+    s.hear("Parachute 500 ml ke 4 piece"); s.set_order_line("P001", 4, "piece")
+    agent = Agent(s, _SequenceLLM([("Parachelta 500 ml 4 piece, ₹704. सही है?", [ToolCall("r", "read_back_order", {})])]))
+    said = _run(agent, "bas itna hi")
+    assert said == ["तो आपका order: Parachute Coconut Oil 500 ml के 4 piece। कुल ₹704। सब सही है जी?"]
+    agent.llm = _SequenceLLM([("धन्यवाद जी, order हो गया!", [])])
+    _run(agent, "haan")
+    assert s.order and s.ended
+
+
+def test_readback_without_the_tool_is_taken_over_by_code(repo, engine):
+    from gtagent.agent.core import Agent, looks_like_readback
+    s = _live(repo, engine)
+    s.hear("Parachute 500 ml ke 4 piece"); s.set_order_line("P001", 4, "piece")
+    view = s._cart_view()
+    assert not looks_like_readback("Parachute 500 ml के 4 piece जोड़ दिए। और कुछ?", view)   # mid-order: no total
+    agent = Agent(s, _SequenceLLM([("Parachute 500 ml 4 piece, कुल ₹704। ठीक है?", [])]))
+    said = _run(agent, "bas")
+    assert said == ["तो आपका order: Parachute Coconut Oil 500 ml के 4 piece। कुल ₹704। सब सही है जी?"]
+    assert s.readback_version == s.cart_version
+    agent.llm = _SequenceLLM([("धन्यवाद!", [])])
+    _run(agent, "haan ji")
+    assert s.order
+
+
+def test_cross_sell_comes_before_the_code_readback(repo, engine):
+    from gtagent.agent.core import Agent
+    from gtagent.agent.llm import ToolCall
+    s = CallSession(repo, engine, "R003")
+    if not s.reco.cross_sell:
+        pytest.skip("no cross-sell idea for this retailer")
+    s.hear("haan ji"); s.verify_identity(True)
+    s.hear("Parachute 500 ml ke 12 piece"); s.set_order_line("P001", 12, "piece")
+    offer = f"{s.reco.cross_sell.label} भी, {s.reco.cross_sell.trial_qty} piece trial के लिए भेज दूँ?"
+    agent = Agent(s, _SequenceLLM([("ठीक है जी।", [ToolCall("r", "read_back_order", {})]), (offer, [])]))
+    assert _run(agent, "bas itna hi") == ["ठीक है जी।", offer]
+    s2 = CallSession(repo, engine, "R003"); s2.hear("haan ji"); s2.verify_identity(True)
+    s2.hear("Parachute 500 ml ke 12 piece"); s2.set_order_line("P001", 12, "piece")
+    agent2 = Agent(s2, _SequenceLLM([("क्या मैं order पढ़ कर पुष्टि करूँ?", [ToolCall("r", "read_back_order", {})]),
+                                     (offer, [])]))
+    assert _run(agent2, "bas itna hi") == [offer]                          # one question per turn
+    agent.llm = _SequenceLLM([("", [ToolCall("r2", "read_back_order", {})])])
+    said = _run(agent, "nahi")
+    assert said and said[-1].startswith("तो आपका order: Parachute Coconut Oil 500 ml के 12 piece")
 
 
 # ------------------------------------------------------------------ 9 Dec: suggestions, pack size, tickets, DNC

@@ -450,8 +450,9 @@ class CallSession:
         self.readback_turn = self.retailer_turn
         self.emit("readback", cart=view)
         return {"status": "ok", **view,
-                "instruction": "Read EVERY line (product, pack size, quantity) and the total in rupees, then ask "
-                               "for an explicit yes. After their reply, call confirm_order with their exact words."}
+                "instruction": "The system reads this order (every line and the total) to the retailer word for "
+                               "word and asks if it is correct. Don't read it yourself. Their clear yes places it; "
+                               "if they change something, update it and call read_back_order again."}
 
     def confirm_order(self, retailer_reply: str) -> dict:
         if (g := self._gate()):
@@ -624,7 +625,8 @@ class CallSession:
 
     def _cross_sell_moment(self) -> dict | None:
         """Business rule, decided in code: offer the ONE cross-sell exactly once, after the retailer's own items
-        and before the read-back, never after a complaint or escalation."""
+        and before the read-back, never after a complaint or escalation. It is a different kind of offer from the
+        due-item suggestions, so it is still made once after they decline one of those (user decision 9 Dec)."""
         c = self.reco.cross_sell
         if (not self._live() or self.cross_sell_offered or not c or c.sku_id in self.cart
                 or any(t["type"] in ("complaint", "escalation") for t in self.tasks)):
@@ -634,8 +636,9 @@ class CallSession:
         self.emit("decision", decision="cross_sell_moment", sku_id=c.sku_id, product=c.label, reason=c.reason)
         return {"status": "offer_cross_sell_first", "product": c.label, "price_inr": p.price,
                 "trial_qty": c.trial_qty, "reason": c.reason,
-                "message": "Before the read-back, offer this ONCE in one short sentence with its reason. If they "
-                           "decline, accept at once; then call read_back_order."}
+                "message": "Before the read-back, offer this ONCE in one short sentence with its reason. It is a "
+                           "normal paid order of the trial quantity: never call it free. If they decline, accept at "
+                           "once; then call read_back_order."}
 
     def _qty_said(self, p, quantity, units: int, source: str) -> dict | None:
         """The quantity must be one the retailer said (last 3 utterances; products allowed for "2 box ... 24 per

@@ -41,7 +41,7 @@ state: dict = {"repo": None, "engine": None, "router": None, "webrtc": None, "ac
 async def lifespan(app: FastAPI):
     state["repo"] = Repo()
     state["engine"] = RecoEngine(state["repo"])
-    state["router"] = default_router("fast")   # 20b first: p50 0.3 s/call vs 1.1 s, same harness pass rate
+    state["router"] = default_router("voice")   # 120b first (9 Dec: p50 0.38 s, p90 0.81 s), 20b races it past 1.2 s, Gemini if Groq is down
     from pipecat.transports.smallwebrtc.request_handler import SmallWebRTCRequestHandler
     state["webrtc"] = SmallWebRTCRequestHandler()
     yield

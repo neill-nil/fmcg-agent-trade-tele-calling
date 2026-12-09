@@ -36,10 +36,11 @@ class LLMResult:
 
 
 class BackendError(Exception):
-    def __init__(self, msg: str, retryable: bool = True, cooldown_s: float = 20):
+    def __init__(self, msg: str, retryable: bool = True, cooldown_s: float = 20, provider_wide: bool = False):
         super().__init__(msg)
         self.retryable = retryable
         self.cooldown_s = cooldown_s
+        self.provider_wide = provider_wide   # outage / auth / spend limit: skip every model of this provider
 
 
 def _estimate_tokens(system: str, messages: list[dict], tools: list[dict]) -> int:
@@ -56,7 +57,8 @@ class GroqBackend:
         self.name = f"groq:{model}"
         self.tpm_limit = tpm_limit or config.GROQ_TPM
         self.extra = extra or {}
-        self.client = AsyncGroq(api_key=config.GROQ_API_KEY, max_retries=0, timeout=20)
+        # 8 s: slowest healthy 120b call seen was 4.4 s; past that the provider is in trouble, so fail over
+        self.client = AsyncGroq(api_key=config.GROQ_API_KEY, max_retries=0, timeout=8)
 
     async def complete(self, system: str, messages: list[dict], tools: list[dict], force_text: bool = False) -> LLMResult:
         import groq
@@ -73,10 +75,14 @@ class GroqBackend:
         except groq.RateLimitError as e:
             raise BackendError(f"{self.name} rate limited: {str(e)[:120]}", cooldown_s=30)
         except (groq.APIConnectionError, groq.APITimeoutError, groq.InternalServerError) as e:
-            raise BackendError(f"{self.name} unavailable: {str(e)[:120]}", cooldown_s=15)
+            raise BackendError(f"{self.name} unavailable: {str(e)[:120]}", cooldown_s=15, provider_wide=True)
         except groq.BadRequestError as e:
             # e.g. model produced a malformed tool call; retry elsewhere
             raise BackendError(f"{self.name} bad request: {str(e)[:200]}", cooldown_s=0)
+        except (groq.AuthenticationError, groq.PermissionDeniedError) as e:   # key revoked, spend limit
+            raise BackendError(f"{self.name} auth: {str(e)[:120]}", cooldown_s=300, provider_wide=True)
+        except groq.APIStatusError as e:   # 404 model retired, 413 too large, anything else: never crash the call
+            raise BackendError(f"{self.name} status {e.status_code}: {str(e)[:120]}", cooldown_s=60)
         dt = time.perf_counter() - t0
         msg = r.choices[0].message
         calls = []
@@ -239,6 +245,11 @@ class Router:
                     return res
                 except BackendError as e:
                     st.cooldown_until = time.time() + e.cooldown_s
+                    if e.provider_wide:   # one Groq timeout means the other Groq models would hang too
+                        prefix = b.name.split(":")[0] + ":"
+                        for other in self.backends:
+                            if other.name.startswith(prefix):
+                                self.state[other.name].cooldown_until = st.cooldown_until
                     errors.append(str(e))
             if time.time() >= deadline:
                 raise RuntimeError("All LLM backends unavailable: " + " | ".join(errors[-4:] or ["quota saturated"]))

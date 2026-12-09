@@ -260,7 +260,7 @@ class RecoEngine:
                        and repo.products[b].pack_quantity[0] < p.pack_quantity[0]]
             score = peer_score
             kind_here = "peer_gap"
-            reason = f"{len(buyers)}/{len(peers)} similar outlets buy it"
+            reason = f"{len(buyers)} of {len(peers)} similar outlets buy it"   # "7/10" came out as "7 में से 10"
             if smaller:
                 kind_here = "trade_up"
                 score += 0.25

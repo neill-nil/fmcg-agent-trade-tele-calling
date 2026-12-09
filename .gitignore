@@ -8,6 +8,7 @@ runs/
 *.log
 # private working notes / challenge brief (not for the public repo)
 PLAN.md
+RESUME_BRIEF.md
 *.docx
 # local tool state
 .claude/
