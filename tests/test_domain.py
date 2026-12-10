@@ -622,3 +622,83 @@ def test_no_hang_up_on_an_unconfirmed_cart(repo, engine):
 def test_zero_width_runs_are_stripped():
     from gtagent.agent.core import clean_speech
     assert clean_speech("Par​​Parachute ​ ​ ​") == "ParParachute"
+
+
+# ------------------------------------------------------------------ test calls 10 Dec (120b, voice)
+def test_hello_is_not_a_yes_to_is_this_the_shop(repo, engine):
+    s = CallSession(repo, engine, "R033")
+    s.hear("Hello जी, कैसे हैं?")
+    out = s.verify_identity(True)
+    assert out["status"] == "not_confirmed" and not s.verified and "retailer_brief" not in out
+    s.hear("हाँ जी, बोलिए")
+    assert s.verify_identity(True)["status"] == "verified"
+    s2 = CallSession(repo, engine, "R042")
+    s2.hear("जी हां।")
+    assert s2.verify_identity(True)["status"] == "verified"
+
+
+def test_order_line_by_product_words_in_one_step(repo, engine):
+    s = _live(repo, engine)
+    s.hear("Parachute Coconut Oil 500 ml ke 4 piece")
+    out = s.set_order_line(product="Parachute Coconut Oil 500 ml", quantity=4, unit="piece")
+    assert out["status"] == "ok" and "P001" in s.cart
+    s.hear("chhoti Parachute ke 4")
+    out = s.set_order_line(product="chhoti Parachute", quantity=4, unit="piece")
+    assert out["status"] != "ok" and "Not added" in out["message"]
+
+
+def test_cross_sell_skipped_when_retailer_asks_to_hear_the_order(repo, engine):
+    s = new_session(repo, engine)
+    s.hear("Saffola Oats 1 kg ke 9 piece"); s.set_order_line("P010", 9, "piece")
+    s.hear("जी, repeat करिए।")
+    assert s.read_back_order()["status"] == "ok"
+    assert any(e.get("decision") == "cross_sell_skipped" for e in s.events)
+
+
+def test_peer_reason_written_in_hindi_by_code():
+    from gtagent.domain.session import say_reason
+    assert say_reason("7 of 10 similar outlets buy it; preferred brand", "Hindi").startswith("10 में से 7")
+    assert "7 out of every 10" in say_reason("7 of 10 similar outlets buy it", "English")
+
+
+def test_never_says_added_for_an_item_not_in_the_cart(repo, engine):
+    from gtagent.agent.core import claims_unadded
+    s = _live(repo, engine)
+    s.hear("Parachute Coconut Oil 500 ml ke 10"); s.set_order_line("P001", 10, "piece")
+    view, prods = s._cart_view(), repo.products.values()
+    assert claims_unadded("Saffola Oats 500 g के 10 piece जोड़ दिए हैं। क्या यह सही है?", view, prods)
+    assert not claims_unadded("Parachute Coconut Oil 500 ml के 10 piece जोड़ दिए।", view, prods)
+    assert not claims_unadded("Saffola Gold 1 litre, 4 piece trial, जोड़ दूँ?", view, prods)
+
+
+def test_one_question_per_turn_then_the_retailer_answers(repo, engine):
+    """Test call 10 Dec: "1000 किस प्रोडक्ट के?" and then the next suggestion in the same turn."""
+    from gtagent.agent.core import Agent
+    from gtagent.agent.llm import ToolCall
+    s = _live(repo, engine)
+    agent = Agent(s, _SequenceLLM([
+        ("कृपया बताइए, 1000 किस प्रोडक्ट के चाहिए?", [ToolCall("f", "find_product", {"query": "Livon Serum 50 ml"})]),
+        ("Parachute 200 ml पिछली बार 19 लिए थे, इस बार 24 भेज दूँ?", []),
+    ]))
+    said = _run(agent, "1000 भेज दीजिए।")
+    assert said == ["कृपया बताइए, 1000 किस प्रोडक्ट के चाहिए?"]
+
+
+def test_goodbye_spoken_when_the_model_hangs_up_silently(repo, engine):
+    from gtagent.agent.core import Agent
+    from gtagent.agent.llm import ToolCall
+    s = _live(repo, engine)
+    agent = Agent(s, _SequenceLLM([("", [ToolCall("e", "end_call", {"disposition": "NO_ORDER"})])]))
+    said = _run(agent, "बस, call खत्म करो।")
+    assert s.ended and said and "धन्यवाद" in said[-1]
+
+
+def test_model_listing_the_whole_cart_is_a_readback(repo, engine):
+    """Harness 10 Dec: the model listed all four lines without the total and asked "सही है?"."""
+    from gtagent.agent.core import looks_like_readback
+    s = _live(repo, engine)
+    s.hear("Parachute Coconut Oil 500 ml ke 10, Saffola Oats 500 g ke 10")
+    s.set_order_line("P001", 10, "piece"); s.set_order_line("P009", 10, "piece")
+    view = s._cart_view()
+    assert looks_like_readback("आपका ऑर्डर: Parachute Coconut Oil 500 ml 10 piece, Saffola Oats 500 g 10 piece. सही है?", view)
+    assert not looks_like_readback("Parachute Coconut Oil 500 ml के 10 piece, और कुछ चाहिए?", view)

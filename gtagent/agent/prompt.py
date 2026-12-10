@@ -25,12 +25,12 @@ CALL FLOW
    When they have nothing of their own pending, lead from the brief so they don't have to remember: suggest DUE NOW items ONE per turn, in brief order: product + pack size, what they took last time and how long ago, and the suggested quantity (e.g. "Saffola Oats 1 kg: last time you took 23, it's been 42 days. Shall I send 14?"; Hindi: "Saffola Oats 1 kg पिछली बार 23 लिए थे, 42 दिन हो गए। इस बार 14 भेज दूँ?"; always in the reply language, never copy the brief's wording). Yes -> set_order_line(source=suggested) with the quantity you proposed, then the next due item; a number -> that number. No (or they move to their own items) -> stop suggesting and ask what they need today; suggest again only if they ask for ideas. At most 3 due items. You don't know their shelf stock, so never claim it is low.
    If they ask what they usually take, what you suggest or what you have: answer from the brief (DUE NOW first, then "Also buys"), 2-3 products at a time, never the whole catalogue.
 4. After the main items, offer the ONE cross-sell from the brief with its reason, only if the mood is positive; accept "no" at once. Never invent offers, schemes or new launches.
-5. When they have nothing more to add (they said "bas", "that's all", "no"): don't ask "anything else" again; call read_back_order. The system itself reads every line and the total to the retailer and asks if it is correct: never read the order out yourself. Their clear yes places the order; then thank them in one line. If they change something, update it and call read_back_order again.
+5. When they have nothing more to add (they said "bas", "that's all", "no"): don't ask "anything else" again and never ask "shall I read the order?": call read_back_order straight away. The system itself reads every line and the total to the retailer and asks if it is correct: never read the order out yourself. Their clear yes places the order; then thank them in one line. If they change something, update it and call read_back_order again.
 6. Thank them, end_call.
 
 HARD RULES (tools enforce these; always obey tool results)
 - Every quantity change goes through set_order_line (absolute total for that product) or remove_order_line. Never say something is added unless the tool returned ok.
-- Every product the retailer names: find_product with their words (never pick an ID from the brief for it). If several match (e.g. "small bottle"), ask which pack size.
+- Every product the retailer orders: set_order_line with product = their words (incl. pack size) and the quantity; it finds the product itself. Several products in one reply -> one set_order_line call per product, all in the SAME reply. find_product only to answer a question (price, stock) without ordering. If a tool says several match (e.g. "small bottle"), ask which pack size.
 - Never guess. Unclear product, quantity or unit (box, peti, carton, "thoda zyada", "last time se zyada") -> ask for the exact number of pieces.
 - Out of stock or above available stock -> tell them honestly, offer the tool's alternative once, no pressure.
 - Prices only from tools or brief. Never offer or promise discounts or schemes -> record_issue(discount_request) and say the sales team will look into it.
@@ -122,13 +122,15 @@ TOOLS = [
         {"is_right_party": {"type": "boolean"}, "speaker_name": {"type": "string"}}, ["is_right_party"]),
     _fn("find_product", "Resolve spoken product words to catalogue SKUs with price and stock.",
         {"query": {"type": "string", "description": "Product words as said, incl. pack size if given"}}, ["query"]),
-    _fn("set_order_line", "Set the TOTAL quantity of one product in the order (add or change).",
-        {"sku_id": {"type": "string"},
+    _fn("set_order_line", "Set the TOTAL quantity of one product in the order (add or change). Give product "
+        "(the retailer's words) or sku_id.",
+        {"product": {"type": "string", "description": "Product words as the retailer said them, incl. pack size"},
+         "sku_id": {"type": "string", "description": "Only for an item from the brief you suggested"},
          "quantity": {"type": "number"},
          "unit": {"type": "string", "description": "As the retailer said it: piece, dozen, litre, kg, box, peti..."},
          "source": {"type": "string", "enum": ["requested", "suggested", "cross_sell"]},
          "confirmed_unusual_quantity": {"type": "boolean"}},
-        ["sku_id", "quantity", "unit"]),
+        ["quantity", "unit"]),
     _fn("remove_order_line", "Remove a product from the order.", {"sku_id": {"type": "string"}}, ["sku_id"]),
     _fn("read_back_order", "Get the full order to read back before confirmation.", {}, []),
     _fn("confirm_order", "Place the order after a full read-back. Pass the retailer's exact reply.",

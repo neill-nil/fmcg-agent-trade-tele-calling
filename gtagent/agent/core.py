@@ -21,6 +21,10 @@ FALLBACK_LINE = {
     "Hindi": "माफ़ कीजिए, एक बार फिर से बोलेंगे?",
     "English": "Sorry, could you say that once more?",
 }
+CLOSING_LINE = {
+    "Hindi": "धन्यवाद जी, आपका दिन शुभ हो!",
+    "English": "Thank you, have a good day!",
+}
 TECH_FAIL_LINE = {
     "Hindi": "माफ़ कीजिए, थोड़ी तकनीकी दिक्कत है। हमारी टीम आपको जल्दी call करेगी।",
     "English": "Sorry, we're having a technical issue. Our team will call you back shortly.",
@@ -33,6 +37,12 @@ _INTERNAL_ID_RX = re.compile(r"\b[PDR]\d{3}\b|\bORD-[\w-]+")   # SKU / distribut
 # Statuses after which a question can stand on its own (nothing failed that the agent must explain).
 _BENIGN = {"ok", "recorded", "scheduled", "verified"}
 _NARRATE_TOOLS = {"read_back_order", "confirm_order"}
+# tool statuses that are not a refusal the retailer must hear about
+_FINE = _BENIGN | {"resolved", "awaiting_reply", "not_requested", "offer_cross_sell_first", "placed",
+                   "already_placed", "ended", "empty"}
+# "added" said as done (not "जोड़ दूँ?", which is an offer)
+_ADDED_RX = re.compile(r"(जोड़|जोड|डाल|लिख|ऐड|add)\s*(कर\s*)?(दिए|दिया|दी|दिये|लिए|लिया|ली)|\badded\b|"
+                       r"\b(jod|daal|likh|add kar)\s*(diye|diya|di|liye|liya)\b", re.I)
 _TOOL_WORDS = {t["function"]["name"].replace("_", "") for t in TOOLS}
 # Business-critical intent the LLM sometimes misses inside a busy first turn -> code flags it explicitly.
 _HUMAN_RX = re.compile(r"\b(real|asli)\s+(sales\s*)?(rep|person|insaan|aadmi|banda)|\bhuman\b|insaan se|aadmi se baat|"
@@ -101,13 +111,34 @@ def looks_like_readback(text: str, view: dict) -> bool:
     """A read-back the model composed itself: a question that states the cart's exact total."""
     if not view["lines"] or "?" not in text:
         return False
-    return f"{round(view['total_value'])}" in re.findall(r"\d+", text.replace(",", ""))
+    if f"{round(view['total_value'])}" in re.findall(r"\d+", text.replace(",", "")):
+        return True
+    # or it lists every line of a multi-item cart and asks (test 10 Dec: no total, retailer heard it twice)
+    low = " ".join(text.lower().split())
+    return len(view["lines"]) >= 2 and all(l["product"].lower() in low for l in view["lines"])
 
 
 def mentions_order(text: str, view: dict) -> bool:
     """Text that talks about items in the cart (a partial read-back the code's version replaces)."""
     low = text.lower()
     return looks_like_readback(text, view) or any(l["product"].split()[0].lower() in low for l in view["lines"])
+
+
+def claims_unadded(text: str, view: dict, products) -> bool:
+    """"Saffola Oats के 10 piece जोड़ दिए" when Oats is not in the cart (test call 10 Dec: the item was dropped
+    and the retailer was told it was added)."""
+    if not _ADDED_RX.search(text):
+        return False
+    low = " ".join(text.lower().split())
+    in_cart = {l["product"].lower() for l in view["lines"]}
+    names_in_cart = {n for n in (p.product_name.lower() for p in products) if any(c.startswith(n) for c in in_cart)}
+    for p in products:
+        label, name = p.label.lower(), p.product_name.lower()
+        if label in low and label not in in_cart:
+            return True
+        if name in low and name not in names_in_cart:
+            return True
+    return False
 
 
 def cut_after_question(text: str) -> str:
@@ -118,7 +149,7 @@ def cut_after_question(text: str) -> str:
 
 
 class Agent:
-    def __init__(self, session: CallSession, llm: Router, now_hhmm: str | None = None, max_rounds: int = 6):
+    def __init__(self, session: CallSession, llm: Router, now_hhmm: str | None = None, max_rounds: int = 10):
         self.s = session
         self.llm = llm
         self.max_rounds = max_rounds
@@ -171,6 +202,7 @@ class Agent:
         self._log("retailer", user_text, switched=switched)
         if switched:
             self.s.emit("language_switch", to=lang, history=self.lang.history[-1])
+        self.s.reply_lang = lang
         tag = f"[reply_in={lang}]"
         if auto and auto.get("status") == "placed":
             tag += (f" (system: retailer confirmed the read-back; order {auto['order_id']} is PLACED. "
@@ -258,8 +290,22 @@ class Agent:
                 self.s.emit("decision", decision="speech_held", reason="claimed a confirmation code refused",
                             draft=text[:80])
                 text, floor = "", False
-            placed = bool(self.s.order and self.s.order.get("cart_version") == self.s.cart_version)
+            asked = any(x.rstrip().endswith("?") for x in spoken)
+            refused = [m for m in self.messages[-len(res.tool_calls):] if res.tool_calls and m.get("role") == "tool"
+                       and json.loads(m["content"]).get("status") not in _FINE]
+            if text and asked:
+                # one question per turn: a second one after "1000 of which product?" (test call 10 Dec)
+                self.s.emit("speech_guard", reason="second question in the same turn", draft=text[:80])
+                text = ""
+            elif text and text.endswith("?") and refused:
+                # asked before seeing a refusal (stock, unclear product, identity): let it re-ask with the result
+                self.s.emit("speech_guard", reason="question held: a tool refused", draft=text[:80])
+                text, floor = "", False
             view = self.s._cart_view()
+            if text and claims_unadded(text, view, self.s.repo.products.values()):
+                self.s.emit("speech_guard", reason="claimed an item was added that is not in the cart", draft=text[:80])
+                text, floor = "", False
+            placed = bool(self.s.order and self.s.order.get("cart_version") == self.s.cart_version)
             if text and not placed and rb_status is None and looks_like_readback(text, view):
                 # read the order out itself without the read-back step: code takes over the read-back
                 if not res.tool_calls:   # drop the spoken-only message by identity (== could hit an older twin)
@@ -295,6 +341,8 @@ class Agent:
                 break
             if (ended and spoke_any) or floor:
                 break
+            if any(x.rstrip().endswith("?") for x in spoken):
+                break   # a question was asked: the retailer answers next
         if not spoke_any and not self.s.ended:
             # used every round on tools without speaking: one last call with tools disabled, so the retailer
             # hears an answer instead of "please repeat" after we actually understood them
@@ -302,6 +350,10 @@ class Agent:
                 res = await self.llm.complete(system + " Now reply to the retailer in 1-2 sentences.",
                                               self.messages, TOOLS, force_text=True)
                 text = cut_after_question(clean_speech(res.text))
+                if text and claims_unadded(text, self.s._cart_view(), self.s.repo.products.values()):
+                    self.s.emit("speech_guard", reason="claimed an item was added that is not in the cart",
+                                draft=text[:80])
+                    text = ""
                 if text and not is_glitch(text) and not wrong_language(text, lang):
                     backends.append(f"{res.backend}:{res.latency_s:.2f}s/{res.tokens}t(forced-text)")
                     self.messages.append({"role": "assistant", "content": text})
@@ -310,6 +362,11 @@ class Agent:
                     yield text
             except RuntimeError:
                 pass
+        if not spoke_any and self.s.ended and lang in CLOSING_LINE:
+            line = CLOSING_LINE[lang]   # "End the call" -> hung up without a word (test call 10 Dec)
+            self._log("agent", line)
+            spoke_any = True
+            yield line
         if not spoke_any:
             line = FALLBACK_LINE.get(lang, FALLBACK_LINE["English"])
             self._log("agent", line, fallback=True)

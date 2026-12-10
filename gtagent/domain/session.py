@@ -47,6 +47,29 @@ CONFIRM_CMD = ["confirm", "कन्फर्म", "place", "प्लेस", "
                "order kar", "order कर", "ऑर्डर कर", "order laga", "order लगा", "ऑर्डर लगा"]
 
 
+# "Is this <shop>?" -> only a real yes (or the shop's name) verifies; "Hello" / "Hello ji, kaise hain?" does not
+IDENTITY_YES = [
+    "haan", "han", "haa", "haanji", "hanji", "ha ji", "ji haan", "ji ha", "yes", "yeah", "yep", "speaking",
+    "bol raha", "bol rahi", "बोल रहा", "बोल रही", "हाँ", "हां", "हा", "जी हाँ", "जी हां", "sahi", "सही", "right",
+    "correct", "bilkul", "बिल्कुल", "ji bolo", "जी बोलिए", "जी बोलो", "बोलिए", "boliye", "haan ji",
+    "ஆமா", "ஆமாம்", "அவுனு", "అవును", "అవునండి", "ಹೌದು", "ಹೌದು", "അതെ", "होय", "હા", "হ্যাঁ", "ହଁ", "হয়",
+]
+# the retailer asks to hear the order / to place it now: read it, don't pitch the cross-sell in between
+READBACK_ASK_RX = re.compile(r"repeat|दोहरा|dohra|सुना|suna|पढ़|padh|read|confirm|कन्फर्म|place|प्लेस", re.I)
+_PEER_RX = re.compile(r"(\d+) of (\d+) similar outlets buy it")
+
+
+def say_reason(reason: str, language: str) -> str:
+    """Peer reason in the reply language, written by code: the model turned "7 of 10" into "7 में से 10"."""
+    m = _PEER_RX.search(reason)
+    if not m:
+        return reason
+    a, b = m.group(1), m.group(2)
+    local = (f"{b} में से {a} मिलती-जुलती दुकानें इसे लेती हैं" if language == "Hindi"
+             else f"{a} out of every {b} similar shops buy it")
+    return reason.replace(m.group(0), local)
+
+
 def _has_any(text: str, words: list[str]) -> bool:
     t = re.sub(r"[।॥]", " ", text.lower())   # Devanagari danda sits inside the Indic range kept below
     t = " " + re.sub(r"[^\w\sऀ-෿']", " ", t) + " "
@@ -119,6 +142,8 @@ class CallSession:
     suggestions_off: bool = False      # retailer turned a suggestion down: no more until they ask for one
     pitch_budget: int = 3              # max due suggestions while they keep saying yes (+3 each time they ask)
     clock_hhmm: str | None = None   # call's local time (set by the agent); callbacks must be after it
+    identity_reasked: bool = False     # asked "is this <shop>?" a second time after an unclear reply
+    reply_lang: str = "Hindi"          # this turn's reply language (set by the agent)
 
     COMPLAINT_RX = re.compile(r"galat|kam aay|kam mil|sirf \d+ (aaye|mile)|damage|toot|tute|tuta|tuti|broke|leak|late aay|der se|"
                               r"expire|shikayat|complain|wrong|short|kharab|problem|issue|dikkat|pareshan|nahi aaya|"
@@ -242,7 +267,8 @@ class CallSession:
             return "due suggestions done: don't suggest more due items; ask if they need anything else"
         nxt = left[0]
         note = (f"next due item, only when the retailer has nothing pending: {nxt.label} (they took {nxt.last_qty} "
-                f"last time, {nxt.days_since} days ago; propose {nxt.suggested_qty}; say it naturally in the reply language)")
+                f"last time, {nxt.days_since} days ago; propose {nxt.suggested_qty}; say it naturally in the reply language"
+                + ("; stock is limited at the distributor, say so" if nxt.suggested_qty < nxt.last_qty else "") + ")")
         if done:
             note += "; already suggested, never repeat: " + ", ".join(l.label for l in done)
         return note
@@ -309,6 +335,14 @@ class CallSession:
     def verify_identity(self, is_right_party: bool, speaker_name: str | None = None) -> dict:
         if self.ended:
             return {"status": "error", "message": "Call already ended."}
+        if is_right_party and self._live() and not self.identity_reasked and not self._identity_said():
+            # "Hello" is not "yes, this is the shop" (test calls 10 Dec): ask once more before revealing anything
+            self.identity_reasked = True
+            self.emit("decision", decision="identity_unconfirmed", reason="no yes or shop name in the reply",
+                      reply=self.last_retailer_text)
+            return {"status": "not_confirmed",
+                    "message": f"They have not confirmed this is {self.retailer.name}. Share nothing yet: politely "
+                               f"ask once more whether this is {self.retailer.name}."}
         self.verified = bool(is_right_party)
         self.emit("identity", verified=self.verified, speaker=speaker_name)
         if not self.verified:
@@ -319,6 +353,15 @@ class CallSession:
         from gtagent.reco.brief import render_brief
         callback = self.repo.open_callback(self.retailer_id)
         return {"status": "verified", "retailer_brief": render_brief(self, callback)}
+
+    def _identity_said(self) -> bool:
+        last = self.last_retailer_text or ""
+        if re.fullmatch(r"\W*(ji|जी|हाँ जी|हां जी)\W*", last.strip().lower()):
+            return True
+        if _has_any(last, IDENTITY_YES):
+            return True
+        shop = [w for w in _norm(self.retailer.name).split() if len(w) > 3 and w not in ("store", "stores", "general")]
+        return any(w in _norm(last) for w in shop)
 
     def find_product(self, query: str) -> dict:
         if (g := self._gate()):
@@ -335,13 +378,22 @@ class CallSession:
                   skus=[res.sku_id] if res.sku_id else (res.candidates or []))
         return out
 
-    def set_order_line(self, sku_id: str, quantity, unit: str = "piece", source: str = "requested",
-                       confirmed_unusual_quantity: bool = False) -> dict:
+    def set_order_line(self, sku_id: str | None = None, quantity=None, unit: str = "piece", source: str = "requested",
+                       confirmed_unusual_quantity: bool = False, product: str | None = None) -> dict:
         if (g := self._gate()):
             return g
+        if quantity is None:
+            return {"status": "error", "message": "Give the quantity. Not added."}
         sku_id = (sku_id or "").upper()
+        if sku_id not in self.repo.products and product:
+            # one step per item: a 4-item order took 8 tool rounds and dropped the last item (test call 10 Dec)
+            found = self.find_product(product)
+            if found.get("status") != "resolved" or "product" not in found:
+                return {**found, "status": found.get("status") if found.get("status") != "resolved" else "unclear",
+                        "message": "Not added. Ask the retailer which product / pack size they mean."}
+            sku_id = found["product"]["sku_id"]
         if sku_id not in self.repo.products:
-            return {"status": "error", "message": f"Unknown SKU '{sku_id}'. Use find_product first."}
+            return {"status": "error", "message": f"Unknown product '{sku_id or product}'. Not added."}
         p = self.repo.products[sku_id]
         if source == "requested" and self._live() and p.brand.lower() not in self.heard_brands:
             # not named by the retailer: at best they agreed to our pitch -> judge (and record) it as a suggestion
@@ -632,11 +684,16 @@ class CallSession:
                 or any(t["type"] in ("complaint", "escalation") for t in self.tasks)):
             return None
         self.cross_sell_offered = True
+        if READBACK_ASK_RX.search(self.last_retailer_text or ""):
+            # "repeat karo" -> the retailer asked for the order, not a pitch (test call 10 Dec)
+            self.emit("decision", decision="cross_sell_skipped", reason="retailer asked to hear / place the order")
+            return None
         p = self.repo.products[c.sku_id]
         self.emit("decision", decision="cross_sell_moment", sku_id=c.sku_id, product=c.label, reason=c.reason)
         return {"status": "offer_cross_sell_first", "product": c.label, "price_inr": p.price,
-                "trial_qty": c.trial_qty, "reason": c.reason,
-                "message": "Before the read-back, offer this ONCE in one short sentence with its reason. It is a "
+                "trial_qty": c.trial_qty, "reason": say_reason(c.reason, self.reply_lang),
+                "message": "Before the read-back, offer this ONCE in one short sentence with its reason (keep the "
+                           "reason's numbers exactly as given). It is a "
                            "normal paid order of the trial quantity: never call it free. If they decline, accept at "
                            "once; then call read_back_order."}
 
