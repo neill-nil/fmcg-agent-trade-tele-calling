@@ -109,7 +109,7 @@ DMS + secondary-sales feeds ─► nightly brief job (warehouse SQL/Spark) ─�
 | Human handoff | Tickets with callback requests | Warm transfer to a live telecaller during the call, with the transcript and cart attached |
 | Quality assurance | Live decision trace per call | Sampled call review, prioritised by guard blocks and read-back corrections. Alerting on regressions |
 | Security | API keys in a local `.env` | A secrets manager, role-based access, PII masking, and audit logs of every order and do-not-call change |
-| Testing | 58 unit tests, a 19-scenario simulated-retailer harness, a voice smoke test | The harness in CI as a release gate, per-language suites, real recorded audio (noise, accents), load tests at peak concurrency |
+| Testing | 66 unit tests, a 19-scenario simulated-retailer harness, a voice smoke test | The harness in CI as a release gate, per-language suites, real recorded audio (noise, accents), load tests at peak concurrency |
 
 ## Part 3. Next features for the retailer (ranked by how much effort they save)
 

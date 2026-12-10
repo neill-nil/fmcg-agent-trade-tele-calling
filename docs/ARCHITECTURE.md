@@ -80,7 +80,7 @@ Every row below exists because a model, in a simulated call, did the wrong thing
 
 | Guard | What it prevents |
 |---|---|
-| Identity gate | No order history or brief before the person confirms they are the shop. A wrong party gets nothing. |
+| Identity gate | No order history or brief before the person confirms they are the shop. "Hello" is not a confirmation: the agent asks once more. A wrong party gets nothing. |
 | Product resolver returns candidates, never a guess | "Chhoti bottle" or "Parachute 200 ml" with several matching lines → the agent must ask which one. |
 | The product line must come from the retailer | The model choosing Parachute Aloe Vera when the retailer said "Parachute 200 ml". |
 | The pack size must come from the retailer | The model picking 500 ml when the product line has 200 ml, 500 ml and 1 L. |
@@ -92,6 +92,9 @@ Every row below exists because a model, in a simulated call, did the wrong thing
 | Read-back written by code from the cart, once per change | Garbled product names ("Parachelta"), skipped lines, and the retailer having to hear the order and say yes four times. |
 | Confirmation gate: the cart must be unchanged since the read-back **and** the retailer's own words must be an explicit yes | Orders placed on "hmm", on a paraphrase, or after a change that was never read back. |
 | A spoken "order confirmed" is held until code places the order | The retailer being told the order was placed when it wasn't. |
+| "Added" is never said for an item that is not in the cart | An item silently dropped while the retailer is told it was added. |
+| One question per turn; a question written before a tool refusal is held | Two questions in one breath; asking "anything else?" while a stock limit goes unmentioned. |
+| An item is added in one step from the retailer's words | Long multi-item orders running out of steps (a 4-item order dropped its last item in a test call). |
 | Suggestions stop at the first "no", and resume only if the retailer asks | Agent pushiness. The retailer listening to a list. |
 | Cross-sell: once, before the read-back, never after a complaint; a paid trial, never called free | Pushy upselling and false promises. |
 | Tickets (complaint, discount, market insight) only if the retailer's words raised them; one per type per call | Invented complaints and duplicate tickets polluting sales-team queues. |
@@ -157,7 +160,7 @@ Each confirmed order is written as JSON to the DMS outbox (`runs/dms_outbox/`), 
 
 ## Testing
 
-- **Unit tests (58, offline):** every guard, the confirmation classifier (Hindi and English yes/no, including *"जी नहीं, order confirm करिए"*), units, the resolver, language switching, and a regression test for each bug found in simulated calls.
+- **Unit tests (66, offline):** every guard, the confirmation classifier (Hindi and English yes/no, including *"जी नहीं, order confirm करिए"*), units, the resolver, language switching, and a regression test for each bug found in simulated calls.
 - **Scenario harness:**
   - **Setup:** all 19 dataset scenarios. A second model plays the retailer from a script, so dozens of full calls cost cents and need no audio.
   - **Assertions:** on the final structured state (order lines, tickets, disposition), not on how the transcript reads.

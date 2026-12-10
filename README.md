@@ -82,7 +82,7 @@ Open http://localhost:7860. The SQLite database is built from `Marico_Synthetic_
 
 ## Results so far (measured 7–9 Dec 2026)
 
-- **Unit tests:** 58 tests run offline in about 2 seconds with no API calls. They cover:
+- **Unit tests:** 66 tests run offline in about 2 seconds with no API calls. They cover:
   - the confirmation gate, stock, units and the product resolver;
   - every guard;
   - language rules;
@@ -131,6 +131,8 @@ uv run python -m scripts.chat R027                    # text call in the termina
 - **Voices:** Malayalam and Odia have no native Sarvam voice yet; the Hindi voice speaks them. Assamese text-to-speech is gated by Sarvam, so the Bengali voice is used.
 - **Regional scripts:** the code checks that a quantity or pack size was actually said only for Hindi, Hinglish and English. In other scripts those checks fail open, and the read-back is the safety net.
 - **Call queue:** the queue ranks retailers and shows their preferred calling window. Automatic time-slotting, and the "not called in the last 3 days" gate, are production work (the setting exists but isn't enforced).
+- **"Same as last time":** not supported yet. The agent asks the retailer to name the products; a one-line repeat of the last order is the first item on the roadmap.
+- **Hold and silence:** "ek minute ruko" or a long silence isn't handled specially yet.
 - **Harness:** the harness uses a simulated retailer. Voice end-to-end latency was checked by hand, not benchmarked.
 - **No real phone calls,** as the brief requires. The call runs over browser WebRTC. Telephony is a transport swap (see [docs/ROADMAP.md](docs/ROADMAP.md)).
 
